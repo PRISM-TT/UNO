@@ -1,0 +1,6 @@
+__pycache__
+*.env
+*.venv/
+.ruff_cache/
+.pytest_cache/
+.DS_Store

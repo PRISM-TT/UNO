@@ -1,0 +1,341 @@
+"""Evaluation runs: manifests, leased execution, recovery, standings.
+
+Invariants:
+- The schedule (seats + seeds) is generated once and frozen in the manifest.
+- Infrastructure retries create new attempts; the DB accepts exactly one
+  authoritative result per scheduled game (PK on game_id).
+- Engine bugs: identify affected games, publish correction, rerun the set.
+  Never selectively rerun inconvenient outcomes.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+
+from . import scheduler as sched_mod
+from . import scoring, store
+from .engine import RULESET_VERSION
+from .protocol import PROTOCOL_VERSION
+
+ENGINE_ID = "engine:triad-uno-v1"
+WORKER_ID = "worker:match-worker-v1"
+
+
+def create_eval(conn: sqlite3.Connection, eval_id: str, team_ids: list[str],
+                appearances_per_team: int, schedule_seed: int,
+                resources: dict, max_turns: int = 1000) -> dict:
+    try:
+        frozen = json.loads(store.get_meta(conn, "frozen_entries", "{}"))
+    except json.JSONDecodeError:
+        frozen = {}
+    # Snapshot the selected version metadata into the evaluation manifest.
+    # Later uploads, designations, or re-freezes cannot alter an in-progress
+    # evaluation's executable entries.
+    entries: dict[str, dict] = {}
+    for team in sorted(team_ids):
+        vid = frozen.get(team)
+        if vid is None:
+            continue
+        row = conn.execute("SELECT id, digest, manifest, archive_path FROM submission_versions WHERE id=?",
+                           (vid,)).fetchone()
+        if row is None:
+            continue
+        entry_manifest = json.loads(row["manifest"])
+        try:
+            report = json.loads(conn.execute(
+                "SELECT report FROM submission_versions WHERE id=?", (vid,)).fetchone()["report"])
+        except (TypeError, json.JSONDecodeError):
+            report = {}
+        build_mode = report.get("stages", {}).get("build", {}).get("mode")
+        entries[team] = {"version_id": int(row["id"]), "digest": row["digest"],
+                         "entrypoint": entry_manifest.get("entrypoint"),
+                         "execution": entry_manifest.get("execution"),
+                         "archive_path": row["archive_path"],
+                         "backend": "docker" if build_mode == "docker" else "subprocess"}
+    manifest = {
+        "eval_id": eval_id,
+        "ruleset": RULESET_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "engine": ENGINE_ID,
+        "worker": WORKER_ID,
+        "teams": sorted(team_ids),
+        "appearances_per_team": appearances_per_team,
+        "schedule_seed": schedule_seed,
+        "resources": resources,
+        "max_turns": max_turns,
+        "scoring": {"points": [5, 3, 2, 1], "draw": 2.75},
+        "entries": entries,
+    }
+    conn.execute("INSERT INTO eval_manifests(id,config,created_at) VALUES(?,?,?)",
+                 (eval_id, store.dumps(manifest), store.now()))
+    games = sched_mod.generate_schedule(sorted(team_ids), appearances_per_team,
+                                        schedule_seed, eval_id=eval_id)
+    for g in games:
+        conn.execute("INSERT INTO scheduled_games(id,eval_id,game_no,block_id,seed,seats,"
+                     "status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                     (g.game_id, eval_id, g.game_no, g.block_id, g.seed,
+                      store.dumps(g.seats), "scheduled", store.now()))
+    return manifest
+
+
+def claim_game(conn: sqlite3.Connection, eval_id: str, worker_id: str,
+               lease_s: float = 300.0) -> dict | None:
+    """Claim one scheduled game with an expiring lease. None if queue empty."""
+    now = store.now()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT g.* FROM scheduled_games g WHERE g.eval_id=? AND g.status='scheduled' "
+            "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.game_id=g.id) "
+            "AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.game_id=g.id "
+            "AND a.status='running' AND a.lease_expires > ?) "
+            "ORDER BY g.game_no LIMIT 1", (eval_id, now)).fetchone()
+        if row is None:
+            conn.execute("COMMIT")
+            return None
+        game_id = row["id"]
+        n = conn.execute("SELECT COALESCE(MAX(attempt_no),0) AS m FROM attempts WHERE game_id=?",
+                         (game_id,)).fetchone()["m"] + 1
+        conn.execute("INSERT INTO attempts(game_id,attempt_no,worker_id,lease_expires,status,"
+                     "created_at) VALUES(?,?,?,?,?,?)",
+                     (game_id, n, worker_id, now + lease_s, "running", now))
+        conn.execute("UPDATE scheduled_games SET status='running' WHERE id=?", (game_id,))
+        conn.execute("COMMIT")
+        return {"game_id": game_id, "attempt_no": n, "seed": row["seed"],
+                "seats": row["seats"], "block_id": row["block_id"],
+                "worker_id": worker_id, "lease_expires": now + lease_s,
+                "lease_s": lease_s}
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def renew_lease(conn: sqlite3.Connection, game_id: str, attempt_no: int,
+                worker_id: str, lease_s: float = 300.0) -> bool:
+    cur = conn.execute("UPDATE attempts SET lease_expires=? WHERE game_id=? AND attempt_no=? "
+                       "AND worker_id=? AND status='running'",
+                       (store.now() + lease_s, game_id, attempt_no, worker_id))
+    return cur.rowcount > 0
+
+
+def complete_game(conn: sqlite3.Connection, eval_id: str, game_id: str, attempt_no: int,
+                  outcome: dict, seats: list[str], worker_id: str | None = None) -> bool:
+    """Store authoritative result. Returns False if a result already exists."""
+    owner_clause = "AND worker_id=?" if worker_id is not None else ""
+    params: list = [game_id, attempt_no]
+    if worker_id is not None:
+        params.append(worker_id)
+    pts = scoring.points_for_game(outcome, seats)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        attempt = conn.execute(
+            f"SELECT status, lease_expires FROM attempts WHERE game_id=? AND attempt_no=? "
+            f"{owner_clause}", params).fetchone()
+        if (attempt is None or attempt["status"] != "running"
+                or attempt["lease_expires"] <= store.now()):
+            conn.execute("ROLLBACK")
+            return False
+        conn.execute("INSERT INTO results(game_id,eval_id,outcome,points,attempts,created_at)"
+                     " VALUES(?,?,?,?,?,?)",
+                     (game_id, eval_id, store.dumps(outcome), store.dumps(pts),
+                      attempt_no, store.now()))
+    except sqlite3.IntegrityError:
+        conn.execute("ROLLBACK")
+        return False  # duplicate completion: first write wins
+    conn.execute("UPDATE attempts SET status='done' WHERE game_id=? AND attempt_no=? "
+                 "AND status='running'", (game_id, attempt_no))
+    conn.execute("UPDATE scheduled_games SET status='done' WHERE id=?", (game_id,))
+    conn.execute("COMMIT")
+    return True
+
+
+def fail_attempt(conn: sqlite3.Connection, game_id: str, attempt_no: int,
+                 error: str, *, infra: bool) -> None:
+    """Agent faults never reach here (they fallback inside the game).
+    infra=True → attempt invalid, game requeues. infra=False → recorded."""
+    status = "infra-failed" if infra else "failed"
+    conn.execute("UPDATE attempts SET status=?, result=? WHERE game_id=? AND attempt_no=?",
+                 (status, store.dumps({"error": error}), game_id, attempt_no))
+    if infra:
+        # Requeue: orphan execution already cleaned by the worker's finally.
+        conn.execute("UPDATE scheduled_games SET status='scheduled' WHERE id=?", (game_id,))
+
+
+def expire_leases(conn: sqlite3.Connection) -> int:
+    """Mark expired running attempts interrupted and requeue their games."""
+    now = store.now()
+    rows = conn.execute("SELECT game_id, attempt_no FROM attempts WHERE status='running' "
+                        "AND lease_expires <= ?", (now,)).fetchall()
+    for r in rows:
+        conn.execute("UPDATE attempts SET status='interrupted' WHERE game_id=? AND attempt_no=?",
+                     (r["game_id"], r["attempt_no"]))
+        conn.execute("UPDATE scheduled_games SET status='scheduled' WHERE id=? AND status='running'",
+                     (r["game_id"],))
+    return len(rows)
+
+
+def quarantine_game(conn: sqlite3.Connection, game_id: str, reason: str) -> None:
+    """Corrupt result: remove it so the game reruns. Logged, never silent."""
+    conn.execute("DELETE FROM results WHERE game_id=?", (game_id,))
+    conn.execute("UPDATE scheduled_games SET status='scheduled' WHERE id=?", (game_id,))
+    store.log_admin(conn, "organizer", "quarantine_game", f"{game_id}: {reason}")
+
+
+def compute_standings(conn: sqlite3.Connection, eval_id: str) -> list[dict]:
+    rows = conn.execute("SELECT r.game_id, r.outcome, g.seats, g.block_id FROM results r "
+                        "JOIN scheduled_games g ON g.id=r.game_id WHERE r.eval_id=?",
+                        (eval_id,)).fetchall()
+    import json
+    results = [{"game_id": r["game_id"], "block_id": r["block_id"],
+                "seats": json.loads(r["seats"]), "outcome": json.loads(r["outcome"])}
+               for r in rows]
+    return scoring.standings(results)
+
+
+def eval_progress(conn: sqlite3.Connection, eval_id: str) -> dict:
+    total = conn.execute("SELECT COUNT(*) AS c FROM scheduled_games WHERE eval_id=?",
+                         (eval_id,)).fetchone()["c"]
+    done = conn.execute("SELECT COUNT(*) AS c FROM results WHERE eval_id=?", (eval_id,)).fetchone()["c"]
+    running = conn.execute("SELECT COUNT(*) AS c FROM scheduled_games WHERE eval_id=? "
+                           "AND status='running'", (eval_id,)).fetchone()["c"]
+    return {"total": total, "done": done, "running": running, "pending": total - done}
+
+
+def resolve_entry(conn: sqlite3.Connection, team_id: str,
+                  eval_id: str | None = None) -> dict | None:
+    if eval_id is not None:
+        row = conn.execute("SELECT config FROM eval_manifests WHERE id=?", (eval_id,)).fetchone()
+        if row is None:
+            return None
+        entries = json.loads(row["config"]).get("entries", {})
+        entry = entries.get(team_id)
+        return entry if isinstance(entry, dict) else None
+    # Development compatibility for callers that resolve a frozen entry
+    # outside an evaluation; official execution always passes eval_id.
+    try:
+        mapping = json.loads(store.get_meta(conn, "frozen_entries", "{}"))
+    except json.JSONDecodeError:
+        return None
+    vid = mapping.get(team_id)
+    row = conn.execute("SELECT manifest, digest FROM submission_versions WHERE id=?", (vid,)).fetchone() \
+        if vid is not None else None
+    return {"entrypoint": json.loads(row["manifest"]).get("entrypoint"),
+            "digest": row["digest"]} if row else None
+
+
+def resolve_entrypoint(conn: sqlite3.Connection, team_id: str,
+                       eval_id: str | None = None) -> list[str] | None:
+    entry = resolve_entry(conn, team_id, eval_id)
+    return entry.get("entrypoint") if entry else None
+
+
+def execute_claimed(conn: sqlite3.Connection, claim: dict, eval_id: str,
+                    artifact_dir: Path, backend: str = "auto",
+                    timeout: float | None = None, max_turns: int | None = None) -> dict:
+    """Run one claimed game to completion with guaranteed result-or-requeue."""
+    from . import replay as replay_mod
+    from .engine import GameConfig
+    from .match_worker import MatchWorker, SeatSpec
+    from .resources import MatchResources
+    local_contexts: list[Path] = []
+
+    eval_row = conn.execute("SELECT config FROM eval_manifests WHERE id=?", (eval_id,)).fetchone()
+    if eval_row is None:
+        raise RuntimeError(f"unknown evaluation {eval_id}")
+    eval_config = json.loads(eval_row["config"])
+    run_timeout = timeout if timeout is not None else float(
+        eval_config.get("resources", {}).get("decision_deadline_s", 5.0))
+    run_max_turns = max_turns if max_turns is not None else int(eval_config.get("max_turns", 1000))
+    seats: list[str] = json.loads(claim["seats"])
+    specs: dict[int, SeatSpec] = {}
+    try:
+        for i, team in enumerate(seats):
+            entry = resolve_entry(conn, team, eval_id)
+            if entry is None or not entry.get("entrypoint"):
+                raise RuntimeError(f"no frozen entry for team {team}")
+            ep = entry["entrypoint"]
+            selected_backend = entry.get("backend", "subprocess") if backend == "auto" else backend
+            if selected_backend == "docker":
+                image = entry.get("image") or entry.get("digest", "")
+                specs[i] = SeatSpec(seat=i, backend="docker", image=image,
+                                    entrypoint=ep,
+                                    gpu=entry.get("execution") == "gpu")
+            else:
+                cwd = env = None
+                archive = entry.get("archive_path")
+                if archive:
+                    from .submissions import _local_command, _materialize, safe_extract
+                    files, err = safe_extract(Path(archive).read_bytes(), Path(archive).name)
+                    if err or files is None:
+                        raise RuntimeError(err or "unable to extract submission")
+                    cwd_path = _materialize(files, Path(archive).parent)
+                    local_contexts.append(cwd_path)
+                    cwd = str(cwd_path)
+                    env = {"PATH": "/usr/local/bin:/usr/bin:/bin",
+                           "PYTHONPATH": str(Path(__file__).parents[1]),
+                           "HOME": str(cwd_path / ".home")}
+                    (cwd_path / ".home").mkdir(exist_ok=True)
+                    ep = _local_command(ep, cwd_path)
+                specs[i] = SeatSpec(seat=i, backend="subprocess", cmd=ep,
+                                    cwd=cwd, env=env)
+    except Exception as exc:
+        fail_attempt(conn, claim["game_id"], claim["attempt_no"], str(exc), infra=True)
+        for context in local_contexts:
+            import shutil
+            shutil.rmtree(context, ignore_errors=True)
+        raise
+    resource_values = eval_config.get("resources", {})
+    allowed = {"match_concurrency", "cpu_per_agent", "ram_per_agent_gib",
+               "gpu_mem_per_agent_gib", "startup_deadline_s", "decision_deadline_s",
+               "startup_concurrency", "tmp_gib"}
+    resource_kwargs = {k: v for k, v in resource_values.items() if k in allowed}
+    resource_kwargs["decision_deadline_s"] = run_timeout
+    resources = MatchResources(**resource_kwargs)
+    worker = MatchWorker(resources=resources)
+    stop_renew = threading.Event()
+    lease_lost = threading.Event()
+
+    def renew_loop() -> None:
+        interval = max(0.05, min(30.0, float(claim.get("lease_s", 300.0)) / 3.0))
+        while not stop_renew.wait(interval):
+            if not renew_lease(conn, claim["game_id"], claim["attempt_no"],
+                               claim.get("worker_id", ""),
+                               lease_s=float(claim.get("lease_s", 300.0))):
+                lease_lost.set()
+                return
+
+    renewer = threading.Thread(target=renew_loop, daemon=True)
+    renewer.start()
+    try:
+        # In-process fast path is NOT used here: official games always go
+        # through the protocol worker (subprocess seats), even in dev.
+        from .match_worker import MatchWorker as MW
+        assert isinstance(worker, MW)
+        state, res = worker.run_match(claim["seed"], specs, GameConfig(max_turns=run_max_turns),
+                                      game_id=claim["game_id"])
+        # Replay artifact: seed + uid action log reconstructed from history?
+        # We persist outcome + public history + points (no hidden hands).
+        payload = {"manifest": {"eval_id": eval_id, "seed": claim["seed"],
+                                "seats": seats, "block_id": claim["block_id"]},
+                   "outcome": res.outcome, "turns": res.turns,
+                   "history": state.history,
+                   "fallbacks": res.fallbacks, "faults": res.faults}
+        replay_mod.save_replay(artifact_dir, claim["game_id"], payload)
+        if lease_lost.is_set():
+            raise RuntimeError("evaluation lease was lost during execution")
+        ok = complete_game(conn, eval_id, claim["game_id"], claim["attempt_no"],
+                           res.outcome, seats, claim.get("worker_id"))
+        return {"ok": ok, "duplicate": not ok, "outcome": res.outcome}
+    except Exception as exc:
+        fail_attempt(conn, claim["game_id"], claim["attempt_no"], f"{type(exc).__name__}: {exc}",
+                     infra=True)
+        raise
+    finally:
+        stop_renew.set()
+        renewer.join(timeout=1)
+        for context in local_contexts:
+            import shutil
+            shutil.rmtree(context, ignore_errors=True)

@@ -1,0 +1,265 @@
+"""Local CLI: play, validate-agent, match, server, worker, and eval tools."""
+
+from __future__ import annotations
+
+import argparse
+import shlex
+import statistics
+import sys
+
+from . import protocol
+from .baselines import HeuristicAgent, RandomAgent
+from .engine import GameConfig, observe
+from .local_runner import run_protocol_game
+from .simulator import run_game
+
+
+def _make_baselines(kind: str, seed: int) -> list:
+    if kind == "random":
+        return [RandomAgent(seed + i) for i in range(4)]
+    if kind == "heuristic":
+        return [HeuristicAgent(seed + i) for i in range(4)]
+    return [RandomAgent(seed + i) if i % 2 == 0 else HeuristicAgent(seed + i)
+            for i in range(4)]
+
+
+def cmd_play(args: argparse.Namespace) -> int:
+    wins = [0, 0, 0, 0]
+    draws = 0
+    for g in range(args.games):
+        seed = args.seed + g
+        agents = _make_baselines(args.baselines, seed * 4)
+        final, _, _ = run_game(seed, agents, GameConfig(max_turns=args.max_turns))
+        if final.outcome and not final.outcome.is_draw:
+            wins[final.outcome.placements[0]] += 1
+        else:
+            draws += 1
+        print(f"game seed={seed}: outcome={final.outcome} turns={final.turn_count}")
+    print(f"first-place wins by seat over {args.games} games: {wins} draws={draws}")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    try:
+        cmd = shlex.split(args.cmd)
+    except ValueError as exc:
+        print(f"error: cannot parse --cmd: {exc}", file=sys.stderr)
+        return 2
+    if not cmd:
+        print("error: --cmd is empty", file=sys.stderr)
+        return 2
+    seats = sorted({int(s) for s in args.seats.split(",") if s.strip() != ""})
+    if any(s < 0 or s > 3 for s in seats):
+        print("error: --seats must be within 0..3", file=sys.stderr)
+        return 2
+    failures = 0
+    all_lat: list[float] = []
+    print(f"validating {args.cmd!r} on seats={seats} games={args.games} "
+          f"timeout={args.timeout}s baselines={args.baselines}")
+    for g in range(args.games):
+        seed = args.seed + g * 100
+        game_id = f"validate-{seed}"
+        baselines = {i: _make_baselines(args.baselines, seed * 4 + 999)[i]
+                     for i in range(4) if i not in seats}
+        chaos = {seats[0]: [3]} if args.restart_test and g == 0 else None
+        try:
+            final, info = run_protocol_game(
+                seed, {s: cmd for s in seats}, baselines,
+                GameConfig(max_turns=args.max_turns), timeout=args.timeout,
+                game_id=game_id, chaos_kill=chaos)
+        except Exception as exc:  # noqa: BLE001 — report, don't crash the CLI
+            print(f"  game {game_id}: RUNNER ERROR {exc}")
+            failures += 1
+            continue
+        fb = sum(info["fallbacks"].values())
+        rs = sum(info["restarts"].values())
+        lats = [l for v in info["latencies"].values() for l in v]
+        all_lat.extend(lats)
+        mean_ms = (statistics.fmean(lats) * 1000) if lats else 0.0
+        max_ms = (max(lats) * 1000) if lats else 0.0
+        shape_err = protocol.check_observation_shape(observe(final, seats[0]))
+        status = "OK" if final.phase == "FINISHED" and shape_err is None else "FAIL"
+        if status == "FAIL":
+            failures += 1
+        print(f"  game {game_id}: {status} outcome={info['outcome']} turns={info['turns']} "
+              f"fallbacks={fb} restarts={rs} latency_mean={mean_ms:.1f}ms max={max_ms:.1f}ms")
+        for f in info["faults"][:5]:
+            print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
+    if all_lat:
+        print(f"overall latency p50~{statistics.median(all_lat)*1000:.1f}ms "
+              f"over {len(all_lat)} decisions")
+    if failures:
+        print(f"VALIDATION FAILED ({failures} failing games)")
+        return 1
+    print("VALIDATION PASSED")
+    return 0
+
+
+def cmd_gpu_report(args: argparse.Namespace) -> int:
+    from .gpu import format_report, probe_gpu
+    print(format_report(probe_gpu()))
+    return 0
+
+
+def cmd_match(args: argparse.Namespace) -> int:
+    try:
+        cmd = shlex.split(args.cmd)
+    except ValueError as exc:
+        print(f"error: cannot parse --cmd: {exc}", file=sys.stderr)
+        return 2
+    if not cmd:
+        print("error: --cmd is empty", file=sys.stderr)
+        return 2
+    seats = sorted({int(s) for s in args.seats.split(",") if s.strip() != ""})
+    if any(s < 0 or s > 3 for s in seats):
+        print("error: --seats must be within 0..3", file=sys.stderr)
+        return 2
+    from .engine import GameConfig
+    from .match_worker import MatchWorker, SeatSpec
+    from .resources import MatchResources
+    resources = MatchResources(decision_deadline_s=args.timeout,
+                               match_concurrency=args.concurrency)
+    failures = 0
+    jobs = []
+    for g in range(args.games):
+        seed = args.seed + g * 100
+        specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=cmd) for s in seats}
+        baselines = {i: _make_baselines(args.baselines, seed * 4 + 999)[i]
+                     for i in range(4) if i not in seats}
+        jobs.append((seed, specs, baselines))
+    # Run through the admission-controlled worker (sequential by default).
+    for seed, specs, baselines in jobs:
+        worker = MatchWorker(resources=resources, baselines=baselines)
+        try:
+            _, res = worker.run_match(seed, specs, GameConfig(max_turns=args.max_turns),
+                                      game_id=f"match-{seed}")
+        except Exception as exc:  # noqa: BLE001 — report, don't crash the CLI
+            print(f"  game match-{seed}: WORKER ERROR {exc}")
+            failures += 1
+            continue
+        fb = sum(res.fallbacks.values())
+        print(f"  game match-{seed}: OK outcome={res.outcome} turns={res.turns} "
+              f"fallbacks={fb} restarts={sum(res.restarts.values())} "
+              f"backends={res.backend}")
+        for f in res.faults[:5]:
+            print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
+        if not worker.healthy:
+            print(f"  worker unhealthy: {worker.unhealthy_reason}")
+            failures += 1
+    if failures:
+        print(f"MATCH FAILED ({failures} failing games)")
+        return 1
+    print("MATCH COMPLETE")
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    from .scheduler import audit_schedule, generate_schedule
+    teams = sorted({t.strip() for t in args.teams.split(",") if t.strip()})
+    games = generate_schedule(teams, args.appearances, args.seed, eval_id=args.eval_id)
+    audit = audit_schedule(games, teams, args.appearances)
+    print(f"games={audit['games']} blocks={audit['blocks']} "
+          f"pair_min={audit['min_pair']} pair_max={audit['max_pair']}")
+    return 0
+
+
+def cmd_standings(args: argparse.Namespace) -> int:
+    from . import evaluation as eval_mod
+    from . import store as store_mod
+    conn = store_mod.connect(args.db)
+    for row in eval_mod.compute_standings(conn, args.eval_id):
+        print(f"{row['rank']:>3} {row['team']:<20} {row['score']:.3f} "
+              f"games={row['games']} se={row['se']:.3f}")
+    return 0
+
+
+def cmd_server(args: argparse.Namespace) -> int:
+    import os
+    os.environ["TRIAD_UNO_DB"] = args.db
+    os.environ["TRIAD_UNO_ARTIFACTS"] = args.artifacts
+    import uvicorn
+
+    from .server import create_app
+    create_app(args.db, __import__("pathlib").Path(args.artifacts))
+    uvicorn.run("triad_uno.server:app", host=args.host, port=args.port)
+    return 0
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    from .worker import main as worker_main
+    return worker_main(args.db, args.artifacts, args.worker_id, args.eval_id,
+                       max_games=args.max_games)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="triad-uno", description="Triad UNO v1 local tools")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("play", help="in-process baseline games")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--games", type=int, default=5)
+    p.add_argument("--baselines", choices=["heuristic", "random", "mix"], default="heuristic")
+    p.add_argument("--max-turns", type=int, default=1000)
+    p.set_defaults(func=cmd_play)
+
+    v = sub.add_parser("validate-agent", help="validate an agent subprocess over the protocol")
+    v.add_argument("--cmd", required=True, help='agent command, e.g. "uv run python examples/python_random/agent.py"')
+    v.add_argument("--games", type=int, default=3)
+    v.add_argument("--seats", default="0", help="comma-separated seats for the subprocess, e.g. 0 or 0,2")
+    v.add_argument("--seed", type=int, default=1)
+    v.add_argument("--timeout", type=float, default=5.0)
+    v.add_argument("--baselines", choices=["heuristic", "random", "mix"], default="heuristic")
+    v.add_argument("--max-turns", type=int, default=1000)
+    v.add_argument("--restart-test", action="store_true",
+                   help="inject a mid-game kill in game 1 to exercise checkpoint restart")
+    v.set_defaults(func=cmd_validate)
+
+    m = sub.add_parser("match", help="four-agent match via the Phase 3 worker")
+    m.add_argument("--cmd", required=True,
+                   help='agent command run on every --seats seat, e.g. "uv run python examples/python_heuristic/agent.py"')
+    m.add_argument("--games", type=int, default=1)
+    m.add_argument("--seats", default="0,1,2,3",
+                   help="comma-separated seats for the subprocess (default all four)")
+    m.add_argument("--seed", type=int, default=1)
+    m.add_argument("--timeout", type=float, default=5.0)
+    m.add_argument("--baselines", choices=["heuristic", "random", "mix"], default="heuristic")
+    m.add_argument("--max-turns", type=int, default=1000)
+    m.add_argument("--concurrency", type=int, default=1)
+    m.set_defaults(func=cmd_match)
+
+    g = sub.add_parser("gpu-report", help="probe GPU occupancy (never fails)")
+    g.set_defaults(func=cmd_gpu_report)
+
+    s = sub.add_parser("server", help="run the submission/results portal")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--db", default="data/triad.db")
+    s.add_argument("--artifacts", default="data/artifacts")
+    s.set_defaults(func=cmd_server)
+
+    w = sub.add_parser("worker", help="run queue worker (practice + eval games)")
+    w.add_argument("--db", default="data/triad.db")
+    w.add_argument("--artifacts", default="data/artifacts")
+    w.add_argument("--worker-id", default="worker-1")
+    w.add_argument("--eval-id", default="final")
+    w.add_argument("--max-games", type=int, default=None)
+    w.set_defaults(func=cmd_worker)
+
+    sc = sub.add_parser("schedule", help="generate and audit an eval schedule")
+    sc.add_argument("--teams", required=True, help="comma-separated team ids")
+    sc.add_argument("--appearances", type=int, default=8)
+    sc.add_argument("--seed", type=int, default=12345)
+    sc.add_argument("--eval-id", default="final")
+    sc.set_defaults(func=cmd_schedule)
+
+    st = sub.add_parser("standings", help="compute standings for an eval")
+    st.add_argument("--db", default="data/triad.db")
+    st.add_argument("--eval-id", default="final")
+    st.set_defaults(func=cmd_standings)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

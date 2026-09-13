@@ -1,0 +1,120 @@
+# Triad UNO v1 — ruleset (normative for Phase 1 engine)
+
+Version: `triad-uno-v1`. This document is the frozen rule source for the engine.
+Any code/docs disagreement is resolved in favour of this file until an ADR changes it.
+
+## 1. Deck (108)
+
+Colours (canonical order): red, yellow, green, blue.
+Kinds: number, skip, reverse, draw_two, wild, wild_draw_four.
+
+Per colour: 1×0, 2×(1..9), 2×skip, 2×reverse, 2×draw_two = 25 per colour → 100.
+Plus: 4×wild, 4×wild_draw_four → 108.
+
+## 2. Deal and setup
+
+- Shuffle with explicit seeded RNG (`random.Random(seed)`).
+- Deal 7 cards per seat, round-robin seats 0..3.
+- Flip one initial discard. While it is Wild Draw Four: return it to the
+  draw pile, reshuffle, reveal another.
+- Choose starter uniformly from {0,1,2,3} with the same RNG.
+- Direction starts clockwise (+1).
+- Apply initial discard:
+  - number → starter acts.
+  - skip → starter skipped; next seat acts.
+  - draw_two → starter draws 2 (recycling/exhaustion apply) and is skipped.
+  - reverse → direction becomes −1; starter is the seat immediately before
+    the selected seat in the original direction: `(selected − 1) mod 4`.
+  - wild → starter chooses colour (`CHOOSE_INITIAL_COLOR`), then takes a normal turn.
+- `turn_count` (completed turns) starts at 0.
+
+## 3. Normal play
+
+- Match active colour, number value, or action symbol. Wilds are special.
+- Wild: always playable; player chooses active colour as part of the action.
+- Wild Draw Four: playable **only** when the hand contains no card whose
+  colour equals the active colour (wilds ignored). Engine enforces.
+- Draw Two / Wild Draw Four: recipient draws 2/4 (as many as possible when
+  short) and loses their turn. No stacking.
+- Skip: next player in current direction is skipped.
+- Reverse: direction flips, then play proceeds to the next player in the new
+  direction.
+- UNO declaration: automatic, no action required.
+- Challenges: none.
+
+## 4. Drawing (restricted)
+
+- Drawing is allowed **only** when no card can legally be played.
+- Draw exactly one card when cards remain.
+- `AFTER_DRAW` exists only when the drawn card is itself legally playable
+  (checked against the updated hand). Otherwise the drawn card is kept
+  automatically and the turn ends.
+- In `AFTER_DRAW` the player may play the drawn card (with colour choice for
+  wilds) or keep it. No other card may be played that turn.
+- Drawing one turn does not carry over; each `TURN` re-evaluates playability.
+
+## 5. Turn counting and limit
+
+- One completed turn = one seat opportunity resolving (play, draw→auto-keep,
+  keep, or play-drawn), including any penalty skip it causes.
+- `CHOOSE_INITIAL_COLOR` is not a turn.
+- `AFTER_DRAW` is part of the same turn, not a new one.
+- `turn_count` increments once per resolved turn.
+- Default `max_turns = 1000`. Reaching it ends the game as a draw
+  (see §7). A finishing play on the limit turn counts as a finish, not a draw.
+
+## 6. Recycling and exhaustion
+
+- When the draw pile is empty and cards are needed: keep the top discard,
+  shuffle all other discards with the engine RNG into a new draw pile.
+- If insufficient cards remain even after recycling, draw as many as possible
+  (possibly zero). A zero-draw turn simply passes (counts as a turn).
+
+## 7. Winning and placements
+
+- Players finish in the order they empty their hands.
+- Finished seats are skipped for all future turn advancement and penalties.
+- Any final-card draw penalty (Draw Two / Wild Draw Four) is applied **before**
+  recording the finish. Skip/Reverse effects of a finishing card also apply.
+- A finishing Wild / Wild Draw Four still sets the active colour.
+- When 3 seats have finished, the last unfinished seat is automatically 4th
+  and the game ends. `placements` has length 4.
+- Turn-limit draw: if `turn_count >= max_turns` with no winner yet:
+  - 0 finishers → four-way draw, `placements = []`.
+- Any turn-limit outcome is scored as a four-way draw (2.75 points each),
+    regardless of the recorded `placements` prefix. The engine still reports
+    `is_draw=True`, `placements`, and `unfinished` for auditability.
+
+## 8. State machine
+
+Phases: `SETUP` (transient, never returned by `new_game`), `CHOOSE_INITIAL_COLOR`,
+`TURN`, `AFTER_DRAW`, `FINISHED`.
+
+- Penalty draws resolve inside the engine; the penalised seat is never asked.
+- `step` rejects invalid actions without partial mutation.
+
+## 9. Observation privacy (per-decision broadcast)
+
+Each decision delivers to the acting seat only:
+
+- its own current hand (local refs `h0..`, never global deck ids),
+- the played card / type / number / chosen colour (public),
+- hand sizes for all seats (counts only, “No. of cards”),
+- top discard, pile sizes, direction, active colour, turn number,
+- public event history, drawn-card ref in `AFTER_DRAW`,
+- explicit legal actions with request-scoped ids `a0..` in canonical order
+  (`a0` is the deterministic fallback).
+
+Other hands, draw-pile order, deck ids, shuffle seed, RNG state, and real
+opponent identities are never exposed.
+
+## 10. Canonical ordering (fallback + `a0`)
+
+1. ordinary numbers, 2. coloured actions (skip, reverse, draw_two),
+3. wild, 4. wild_draw_four.
+Within a category: fixed colour order (red, yellow, green, blue), then value
+(0..9) / kind order (skip, reverse, draw_two).
+Wild colour variants are ordered by most-common colour in the acting hand;
+ties break by fixed colour order.
+`draw` / `keep` / `choose_color` have exactly one variant each where legal;
+their ordering is trivial.
