@@ -28,35 +28,47 @@ from __future__ import annotations
 import json
 import sys
 import traceback
+from typing import Any
 
 from . import protocol
 
+JsonDict = dict[str, Any]
+Checkpoint = Any
 
-def log(*parts) -> None:
+
+def log(*parts: Any) -> None:
+    """Write diagnostics to stderr (stdout is protocol-only)."""
     print(*parts, file=sys.stderr, flush=True)
 
 
 class UnoAgent:
     """Base class for Python agents."""
 
-    def on_initialize(self, game_id: str, seat: int, config: dict):
+    def on_initialize(  # pylint: disable=unused-argument
+        self, game_id: str, seat: int, config: JsonDict
+    ) -> Checkpoint:
         """Called once per game. Return the initial checkpoint (or None)."""
-        return
+        return None
 
-    def select_action(self, observation: dict, agent_state):
+    def select_action(
+        self, observation: JsonDict, agent_state: Checkpoint
+    ) -> tuple[str, Checkpoint]:
         """Return ``(action_id, new_agent_state)``.
 
         ``new_agent_state`` of None keeps the previous checkpoint.
         """
         raise NotImplementedError
 
-    def on_game_over(self, outcome: dict, final_observation: dict, agent_state) -> None:
+    def on_game_over(  # pylint: disable=unused-argument
+        self, outcome: JsonDict, final_observation: JsonDict, agent_state: Checkpoint
+    ) -> None:
         """Called once per game before the container is destroyed."""
         return
 
     # -- protocol loop ----------------------------------------------------
 
     def run(self) -> None:
+        """Run the newline-JSON protocol loop on stdin/stdout."""
         stdin = sys.stdin
         for raw in stdin:
             line = raw.strip()
@@ -73,46 +85,56 @@ class UnoAgent:
                 continue
             mtype = msg["type"]
             if mtype == "initialize":
-                try:
-                    state = self.on_initialize(
-                        msg["game_id"], msg["seat"], msg.get("config", {}))
-                except Exception:  # noqa: BLE001 — crash loudly; organizer restarts us
-                    traceback.print_exc(file=sys.stderr)
-                    sys.exit(1)
-                if state is not None and not protocol.is_checkpoint_ok(state):
-                    log("sdk: initial checkpoint oversized; sending null")
-                    state = None
-                self._send(protocol.build_ready(msg["request_id"], state))
+                self._handle_initialize(msg)
             elif mtype == "act":
-                try:
-                    action_id, new_state = self.select_action(
-                        msg["observation"], msg.get("agent_state"))
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc(file=sys.stderr)
-                    sys.exit(1)
-                if not isinstance(action_id, str):
-                    log("sdk: select_action must return a string action_id")
-                    sys.exit(1)
-                if new_state is not None and not protocol.is_checkpoint_ok(new_state):
-                    log("sdk: checkpoint exceeds 1 MiB; failing this response")
-                    sys.exit(1)
-                self._send(protocol.build_action(
-                    msg["request_id"], action_id, new_state))
+                self._handle_act(msg)
             elif mtype == "game_over":
-                try:
-                    self.on_game_over(msg["outcome"],
-                                      msg.get("final_observation", {}),
-                                      None)
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc(file=sys.stderr)
-                    sys.exit(1)
-                self._send(protocol.build_done(msg["request_id"]))
+                self._handle_game_over(msg)
                 return
 
-    def _send(self, msg: dict) -> None:
+    def _handle_initialize(self, msg: JsonDict) -> None:
+        """Answer one initialize request; exit(1) on agent fault."""
+        try:
+            # pylint: disable=assignment-from-none  # hook returns Checkpoint (= Any); None is valid
+            state = self.on_initialize(msg["game_id"], msg["seat"], msg.get("config", {}))
+        except Exception:  # pylint: disable=broad-exception-caught  # noqa: BLE001 — crash loudly; organizer restarts us
+            traceback.print_exc(file=sys.stderr)
+            sys.exit(1)
+        if state is not None and not protocol.is_checkpoint_ok(state):
+            log("sdk: initial checkpoint oversized; sending null")
+            state = None
+        self._send(protocol.build_ready(msg["request_id"], state))
+
+    def _handle_act(self, msg: JsonDict) -> None:
+        """Answer one act request; exit(1) on agent fault or bad response."""
+        try:
+            action_id, new_state = self.select_action(msg["observation"], msg.get("agent_state"))
+        except Exception:  # pylint: disable=broad-exception-caught  # noqa: BLE001 — crash loudly; organizer restarts us
+            traceback.print_exc(file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(action_id, str):
+            log("sdk: select_action must return a string action_id")
+            sys.exit(1)
+        if new_state is not None and not protocol.is_checkpoint_ok(new_state):
+            log("sdk: checkpoint exceeds 1 MiB; failing this response")
+            sys.exit(1)
+        self._send(protocol.build_action(msg["request_id"], action_id, new_state))
+
+    def _handle_game_over(self, msg: JsonDict) -> None:
+        """Answer one game_over request; exit(1) on agent fault."""
+        try:
+            self.on_game_over(msg["outcome"], msg.get("final_observation", {}), None)
+        except Exception:  # pylint: disable=broad-exception-caught  # noqa: BLE001 — crash loudly; organizer restarts us
+            traceback.print_exc(file=sys.stderr)
+            sys.exit(1)
+        self._send(protocol.build_done(msg["request_id"]))
+
+    def _send(self, msg: JsonDict) -> None:
+        """Write one protocol line to stdout."""
         sys.stdout.write(protocol.dumps_line(msg) + "\n")
         sys.stdout.flush()
 
 
 def run_agent(agent: UnoAgent) -> None:
+    """Run an agent's protocol loop until game_over."""
     agent.run()

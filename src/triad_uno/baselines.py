@@ -7,20 +7,34 @@ explicit legal actions). They never touch hidden state.
 from __future__ import annotations
 
 import random
+from typing import Any
+
+JsonDict = dict[str, Any]
 
 
-class RandomAgent:
-    def __init__(self, seed: int = 0):
+def _action_id(entry: JsonDict) -> str:
+    """Extract a validated action id from one legal-action entry."""
+    action_id = entry["action_id"]
+    assert isinstance(action_id, str)
+    return action_id
+
+
+class RandomAgent:  # pylint: disable=too-few-public-methods
+    """Uniform random baseline (seeded per instance)."""
+
+    def __init__(self, seed: int = 0) -> None:
+        """Create a baseline with its own RNG stream."""
         self.rng = random.Random(seed)
 
-    def select(self, observation: dict) -> str:
+    def select(self, observation: JsonDict) -> str:
+        """Return a random legal action id."""
         legal = observation["legal_actions"]
         if not legal:
             raise RuntimeError("no legal actions")
-        return self.rng.choice(legal)["action_id"]
+        return _action_id(self.rng.choice(legal))
 
 
-class HeuristicAgent:
+class HeuristicAgent:  # pylint: disable=too-few-public-methods
     """Plays first non-wild in canonical order; keeps wilds; plays drawn cards.
 
     Canonical order already sorts numbers → actions → wild → WD4 with a0 as
@@ -29,24 +43,30 @@ class HeuristicAgent:
     variants that way, so a0 among wilds is already the preferred colour).
     """
 
-    def __init__(self, seed: int = 0):
+    def __init__(self, seed: int = 0) -> None:
+        """Create a baseline with its own RNG stream."""
         self.rng = random.Random(seed)
 
-    def select(self, observation: dict) -> str:
+    def select(self, observation: JsonDict) -> str:
+        """Return the heuristic action id for an observation."""
         legal = observation["legal_actions"]
         if not legal:
             raise RuntimeError("no legal actions")
         phase = observation["phase"]
         if phase == "CHOOSE_INITIAL_COLOR":
-            return legal[0]["action_id"]
+            return _action_id(legal[0])
         if phase == "AFTER_DRAW":
             plays = [a for a in legal if a["type"] == "play"]
             if plays:
-                return plays[0]["action_id"]
-            return legal[0]["action_id"]
+                return _action_id(plays[0])
+            return _action_id(legal[0])
         # TURN
-        non_wild = [a for a in legal
-                    if a["type"] == "play" and (a.get("card") or {}).get("kind") not in ("wild", "wild_draw_four")]
+        non_wild = [
+            a
+            for a in legal
+            if a["type"] == "play"
+            and (a.get("card") or {}).get("kind") not in ("wild", "wild_draw_four")
+        ]
         if non_wild:
-            return non_wild[0]["action_id"]
-        return legal[0]["action_id"]
+            return _action_id(non_wild[0])
+        return _action_id(legal[0])

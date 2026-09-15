@@ -11,16 +11,42 @@ from fastapi.testclient import TestClient
 
 ADMIN = "test-admin-token"
 
+# Self-contained stdlib agent: always answers the canonical first legal
+# action and echoes the checkpoint. Runs identically on the host (validation
+# fallback) and inside the fixture image (Docker path).
+MINIMAL_AGENT = (
+    "import sys, json\n"
+    "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+    "for raw in sys.stdin:\n"
+    "    m = json.loads(raw)\n"
+    "    t = m.get('type')\n"
+    "    if t == 'initialize':\n"
+    "        send({'type': 'ready', 'request_id': m['request_id'], 'agent_state': None})\n"
+    "    elif t == 'act':\n"
+    "        legal = m['observation']['legal_actions']\n"
+    "        send({'type': 'action', 'request_id': m['request_id'],\n"
+    "              'action_id': legal[0]['action_id'], 'agent_state': m.get('agent_state')})\n"
+    "    elif t == 'game_over':\n"
+    "        send({'type': 'done', 'request_id': m['request_id']}); break\n"
+)
+
 
 def make_archive_bytes(entrypoint) -> bytes:
+    # Hermetic fixture: the same archive must validate on the Docker path
+    # (container-valid argv + self-contained stdlib agent, no host paths or
+    # organizer imports) and on the Docker-less subprocess fallback. The
+    # passed entrypoint is accepted for signature parity but the hermetic
+    # one is used so this test passes with or without a daemon.
+    _ = entrypoint
     manifest = {"game": "triad-uno-v1", "protocol_version": "1.0",
-                "entrypoint": entrypoint, "execution": "cpu",
+                "entrypoint": ["python3", "src/agent.py"], "execution": "cpu",
                 "language": "python", "models": []}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("submission.json", json.dumps(manifest))
-        z.writestr("Dockerfile", "FROM python:3.11\n")
-        z.writestr("src/agent.py", "x=1\n")
+        z.writestr("Dockerfile",
+                   "FROM python:3.11-slim\nWORKDIR /app\nCOPY src/ ./src/\n")
+        z.writestr("src/agent.py", MINIMAL_AGENT)
         z.writestr("README.md", "# t\n")
         z.writestr("provenance.md", "none\n")
     return buf.getvalue()

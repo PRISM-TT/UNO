@@ -78,12 +78,32 @@ def cmd_validate(args: argparse.Namespace) -> int:
         mean_ms = (statistics.fmean(lats) * 1000) if lats else 0.0
         max_ms = (max(lats) * 1000) if lats else 0.0
         shape_err = protocol.check_observation_shape(observe(final, seats[0]))
-        status = "OK" if final.phase == "FINISHED" and shape_err is None else "FAIL"
+        # Injected chaos kills (restart-test) are expected organizer faults:
+        # they must survive as restarts with the accepted checkpoint and never
+        # look like agent faults. Everything else is a validation failure.
+        injected = [f for f in info["faults"] if f.get("stage") == "chaos-kill"]
+        unexpected = [f for f in info["faults"] if f.get("stage") != "chaos-kill"]
+        unexpected_rs = rs - min(rs, len(injected))
+        reasons = []
+        if final.phase != "FINISHED":
+            reasons.append("unfinished game")
+        if shape_err is not None:
+            reasons.append("bad observation shape")
+        if unexpected:
+            reasons.append(f"{len(unexpected)} unexpected fault(s)")
+        if unexpected_rs:
+            reasons.append(f"{unexpected_rs} unexpected restart(s)")
+        if fb:
+            reasons.append(f"{fb} fallback(s)")
+        status = "OK" if not reasons else "FAIL"
         if status == "FAIL":
             failures += 1
         print(f"  game {game_id}: {status} outcome={info['outcome']} turns={info['turns']} "
-              f"fallbacks={fb} restarts={rs} latency_mean={mean_ms:.1f}ms max={max_ms:.1f}ms")
-        for f in info["faults"][:5]:
+              f"fallbacks={fb} restarts={rs} (injected={len(injected)}) "
+              f"latency_mean={mean_ms:.1f}ms max={max_ms:.1f}ms")
+        if reasons:
+            print(f"    reasons: {'; '.join(reasons)}")
+        for f in unexpected[:5]:
             print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
     if all_lat:
         print(f"overall latency p50~{statistics.median(all_lat)*1000:.1f}ms "
