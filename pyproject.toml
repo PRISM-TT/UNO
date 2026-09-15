@@ -16,6 +16,8 @@ dev = [
   "pytest>=8",
   "ruff>=0.9",
   "jsonschema>=4",
+  "mypy>=1.11",
+  "types-jsonschema>=4",
 ]
 
 [project.scripts]
@@ -34,5 +36,34 @@ pythonpath = ["src"]
 target-version = "py311"
 line-length = 100
 
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812", # conflicts with ruff-format
+  "ISC001", # conflicts with ruff-format
+  "CPY001", # project is not a redistributed library
+]
+
 [tool.ruff.lint.per-file-ignores]
-"src/triad_uno/server.py" = ["B008"]
+# pytest style relies on bare asserts and literal test data
+"tests/**" = ["S101", "PLR2004"]
+# Deterministic game RNG; cryptographic quality is neither needed nor wanted.
+"src/triad_uno/baselines.py" = ["S311"]
+"src/triad_uno/engine.py" = ["S311"]
+"src/triad_uno/scheduler.py" = ["S311"]
+# The CLI's purpose is to write human-readable results to stdout.
+"src/triad_uno/cli.py" = ["T201", "BLE001"]
+# Trusted local executables (agent processes, docker, nvidia-smi) are launched
+# with resolved absolute paths and shell=False; these are not untrusted input.
+"src/triad_uno/agent_session.py" = ["S603"]
+"src/triad_uno/gpu.py" = ["S603"]
+"src/triad_uno/match_worker.py" = ["S603"]
+"src/triad_uno/submissions.py" = ["S603", "BLE001"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = ["src", "."]
+namespace_packages = true
+explicit_package_bases = true
+files = ["src", "tests"]

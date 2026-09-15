@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -101,29 +102,34 @@ CREATE TABLE IF NOT EXISTS meta (
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
+    """Open (creating if needed) the SQLite database and apply the schema."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=30.0, isolation_level=None,
-                           check_same_thread=False)
+    conn = sqlite3.connect(str(p), timeout=30.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
 
 
 def now() -> float:
+    """Return the current wall-clock time as a Unix timestamp."""
     return time.time()
 
 
 def hash_token(token: str) -> str:
+    """Return the hex SHA-256 digest used to store team tokens."""
     return hashlib.sha256(token.encode()).hexdigest()
 
 
 def create_team(conn: sqlite3.Connection, team_id: str, name: str) -> str:
+    """Insert a team and return its freshly generated plaintext token."""
     token = secrets.token_urlsafe(24)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute("INSERT INTO teams(id,name,token_hash,created_at) VALUES(?,?,?,?)",
-                     (team_id, name, hash_token(token), now()))
+        conn.execute(
+            "INSERT INTO teams(id,name,token_hash,created_at) VALUES(?,?,?,?)",
+            (team_id, name, hash_token(token), now()),
+        )
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -131,26 +137,35 @@ def create_team(conn: sqlite3.Connection, team_id: str, name: str) -> str:
     return token
 
 
-def auth_team(conn: sqlite3.Connection, token: str) -> dict | None:
-    row = conn.execute("SELECT * FROM teams WHERE token_hash=?",
-                       (hash_token(token),)).fetchone()
+def auth_team(conn: sqlite3.Connection, token: str) -> dict[str, Any] | None:
+    """Return the team row matching a plaintext token, or None if unknown."""
+    row = conn.execute("SELECT * FROM teams WHERE token_hash=?", (hash_token(token),)).fetchone()
     return dict(row) if row else None
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    """Return a metadata value from the `meta` table, or `default`."""
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
-                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    """Insert or update a metadata value in the `meta` table."""
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
 
 
 def log_admin(conn: sqlite3.Connection, actor: str, action: str, detail: str = "") -> None:
-    conn.execute("INSERT INTO admin_log(actor,action,detail,created_at) VALUES(?,?,?,?)",
-                 (actor, action, detail, now()))
+    """Append an administrator action to the audit log."""
+    conn.execute(
+        "INSERT INTO admin_log(actor,action,detail,created_at) VALUES(?,?,?,?)",
+        (actor, action, detail, now()),
+    )
 
 
-def dumps(obj) -> str:
+def dumps(obj: object) -> str:
+    """Serialize an object to canonical compact JSON."""
     return json.dumps(obj, separators=(",", ":"), sort_keys=True)

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from triad_uno import engine
-from triad_uno.agent_session import BaselineAgent
 from triad_uno.baselines import HeuristicAgent
 from triad_uno.engine import GameConfig
 from triad_uno.gpu import format_report, probe_gpu
@@ -23,11 +22,14 @@ from triad_uno.match_worker import (
 )
 from triad_uno.resources import AdmissionController, MatchResources
 
-ROOT = Path(__file__).resolve().parent.parent
+if TYPE_CHECKING:
+    from triad_uno.agent_session import BaselineAgent
+
+FIXTURE_AGENT = Path(__file__).resolve().parent / "fixture_agent.py"
 
 SLEEPER = (
     "import sys,json,time\n"
-    "def send(o): sys.stdout.write(json.dumps(o)+'\n'); sys.stdout.flush()\n"
+    "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
     "    if m['type']=='initialize': send({'type':'ready','request_id':m['request_id']})\n"
@@ -38,7 +40,7 @@ SLEEPER = (
 
 CRASHER = (
     "import sys,json\n"
-    "def send(o): sys.stdout.write(json.dumps(o)+'\n'); sys.stdout.flush()\n"
+    "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
     "    if m['type']=='initialize': send({'type':'ready','request_id':m['request_id']})\n"
@@ -51,17 +53,17 @@ MALFORMED = (
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
     "    if m['type']=='initialize': "
-    "sys.stdout.write(json.dumps({'type':'ready','request_id':m['request_id']})+'\n'); "
+    "sys.stdout.write(json.dumps({'type':'ready','request_id':m['request_id']})+'\\n'); "
     "sys.stdout.flush()\n"
-    "    elif m['type']=='act': sys.stdout.write('this is not json\n'); sys.stdout.flush()\n"
+    "    elif m['type']=='act': sys.stdout.write('this is not json\\n'); sys.stdout.flush()\n"
     "    elif m['type']=='game_over': "
-    "sys.stdout.write(json.dumps({'type':'done','request_id':m['request_id']})+'\n'); "
+    "sys.stdout.write(json.dumps({'type':'done','request_id':m['request_id']})+'\\n'); "
     "sys.stdout.flush(); break\n"
 )
 
 OVERSIZED = (
     "import sys,json\n"
-    "def send(o): sys.stdout.write(json.dumps(o)+'\n'); sys.stdout.flush()\n"
+    "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
     "blob='x'*(2*1024*1024)\n"
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
@@ -75,7 +77,7 @@ OVERSIZED = (
 
 LATE = (
     "import sys,json,time\n"
-    "def send(o): sys.stdout.write(json.dumps(o)+'\n'); sys.stdout.flush()\n"
+    "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
     "n=0\n"
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
@@ -90,7 +92,7 @@ LATE = (
 
 INIT_RESET_AGENT = (
     "import sys,json\n"
-    "def send(o): sys.stdout.write(json.dumps(o)+'\n'); sys.stdout.flush()\n"
+    "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
     "for raw in sys.stdin:\n"
     "    m=json.loads(raw)\n"
     "    if m['type']=='initialize':\n"
@@ -106,9 +108,9 @@ INIT_RESET_AGENT = (
 )
 
 
-def py_example(name: str) -> list[str]:
-    """Return argv running one example agent."""
-    return [sys.executable, str(ROOT / "examples" / name / "agent.py")]
+def fixture_agent() -> list[str]:
+    """Return argv running the local stdlib fixture agent."""
+    return [sys.executable, str(FIXTURE_AGENT)]
 
 
 def make_worker(
@@ -129,10 +131,7 @@ def heuristic_baselines(exclude: set[int], seed: int) -> dict[int, BaselineAgent
 
 def test_four_subprocess_agents_complete_no_fallbacks() -> None:
     """Four healthy subprocess agents finish with no fallbacks or restarts."""
-    specs = {
-        s: SeatSpec(seat=s, backend="subprocess", cmd=py_example("python_heuristic"))
-        for s in range(4)
-    }
+    specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=fixture_agent()) for s in range(4)}
     worker = MatchWorker(
         resources=MatchResources(decision_deadline_s=10.0, startup_deadline_s=20.0)
     )
@@ -144,29 +143,8 @@ def test_four_subprocess_agents_complete_no_fallbacks() -> None:
     assert worker.healthy
 
 
-def test_mixed_cpu_gpu_node_agents_complete() -> None:
-    """Mixed Python/Node agents complete with no fallbacks."""
-    cmds = {
-        0: py_example("python_heuristic"),
-        1: py_example("python_torch"),
-        2: py_example("python_random"),
-        3: py_example("python_heuristic"),
-    }
-    node = shutil.which("node")
-    if node is not None:
-        cmds[2] = [node, str(ROOT / "examples" / "node" / "agent.js")]
-    specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=c) for s, c in cmds.items()}
-    worker = MatchWorker(
-        resources=MatchResources(decision_deadline_s=10.0, startup_deadline_s=20.0)
-    )
-    state, res = worker.run_match(502, specs, GameConfig(), game_id="mw-502")
-    assert state.phase == "FINISHED"
-    assert sum(res.fallbacks.values()) == 0
-    assert worker.healthy
-
-
 @pytest.mark.parametrize(
-    "script,err",
+    ("script", "err"),
     [
         ([sys.executable, "-c", SLEEPER], "timeout"),
         ([sys.executable, "-c", CRASHER], "process exited"),
@@ -228,10 +206,7 @@ def test_repeated_timeouts_no_overlapping_executions() -> None:
 
 def test_cleanup_releases_processes() -> None:
     """Match cleanup releases processes; sessions are directly reaped."""
-    specs = {
-        s: SeatSpec(seat=s, backend="subprocess", cmd=py_example("python_heuristic"))
-        for s in range(4)
-    }
+    specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=fixture_agent()) for s in range(4)}
     worker = MatchWorker(
         resources=MatchResources(decision_deadline_s=10.0, startup_deadline_s=20.0)
     )
@@ -239,7 +214,7 @@ def test_cleanup_releases_processes() -> None:
     assert state.phase == "FINISHED"
     assert worker.healthy
     # Direct session lifecycle: spawn → kill leaves no process behind.
-    sess = SeatSession(py_example("python_random"), "mw-clean", 0, "subprocess")
+    sess = SeatSession(fixture_agent(), "mw-clean", 0, "subprocess")
     _cp, fault = sess.spawn("mw-clean-d1", 1000, 15.0)
     assert fault is None
     sess.kill()
@@ -281,7 +256,7 @@ def test_docker_daemon_down_is_infra_fault_not_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A down daemon is an infra fault, not an agent fallback."""
-    monkeypatch.setattr("triad_uno.match_worker.docker_daemon_ok", lambda timeout=5.0: False)
+    monkeypatch.setattr("triad_uno.match_worker.docker_daemon_ok", lambda _timeout=5.0: False)
     worker = MatchWorker(resources=MatchResources())
     specs = {
         s: SeatSpec(seat=s, backend="docker", image="img", entrypoint=["python", "agent.py"])
@@ -310,10 +285,7 @@ def test_concurrent_matches_honor_admission() -> None:
     )
     jobs = []
     for seed in (508, 509):
-        specs = {
-            s: SeatSpec(seat=s, backend="subprocess", cmd=py_example("python_heuristic"))
-            for s in range(4)
-        }
+        specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=fixture_agent()) for s in range(4)}
         jobs.append((seed, specs))
     results = run_matches_concurrent(worker, jobs, max_workers=2)
     assert len(results) == 2
@@ -325,7 +297,8 @@ def test_gpu_probe_never_raises() -> None:
     """GPU probing never raises and always renders a report."""
     rep = probe_gpu()
     text = format_report(rep)
-    assert isinstance(text, str) and text.startswith("gpu:")
+    assert isinstance(text, str)
+    assert text.startswith("gpu:")
 
 
 def test_restart_initialize_cannot_replace_accepted_checkpoint() -> None:

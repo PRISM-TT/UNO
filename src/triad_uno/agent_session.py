@@ -21,42 +21,90 @@ This module owns the shared trust boundary so the two runners cannot drift:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import select
+import shutil
 import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, TypeVar, Unpack, cast
 
 from . import engine, protocol
 from .engine import EngineAction, GameState, Transition
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 JsonDict = dict[str, Any]
 Checkpoint = Any
+_T = TypeVar("_T")
 
 
-class BaselineAgent(Protocol):  # pylint: disable=too-few-public-methods
+def _require(value: _T | None, message: str) -> _T:
+    """Return a required value, raising a fixed assertion when it is absent."""
+    if value is None:
+        raise AssertionError(message)
+    return value
+
+
+class BaselineAgent(Protocol):
     """In-process fallback opponent used for non-protocol seats."""
 
     def select(self, observation: JsonDict) -> str:
         """Return a request-scoped action id (``a0..``) for an observation."""
-        ...  # pylint: disable=unnecessary-ellipsis  # pragma: no cover - explicit Protocol stub
+        ...  # pragma: no cover - explicit Protocol stub
+
+
+class _HasFileno(Protocol):
+    """Stream exposing a file descriptor for deadline-bounded writes."""
+
+    def fileno(self) -> int:
+        """Return the stream's file descriptor."""
+        ...
+
+
+class _ReadablePipe(Protocol):
+    """Readable stream retained for post-game stderr diagnostics."""
+
+    def read(self, size: int = -1) -> bytes | str:
+        """Read up to ``size`` bytes or characters."""
+        ...
 
 
 CwdType = str | os.PathLike[str] | None
 EnvType = dict[str, str] | None
 
-KEEP: Any = object()  # sentinel: checkpoint unchanged
-OUTPUT_LIMIT: Any = object()  # sentinel: peer exceeded the line bound
+
+class SessionOptions(TypedDict, total=False):
+    """Optional process configuration for a protocol session."""
+
+    cwd: CwdType
+    env: EnvType
+    text: bool
+    bufsize: int
+
+
+class _ActOptions(TypedDict):
+    """Keyword fields of one act request."""
+
+    legal_ids: set[str]
+    timeout: float
+    game_id: str
+    deadline: NotRequired[float | None]
+    started_at: NotRequired[float | None]
+
+
+KEEP: object = object()  # sentinel: checkpoint unchanged
+OUTPUT_LIMIT: object = object()  # sentinel: peer exceeded the line bound
 MAX_QUEUED_LINES = 64
 READ_CHUNK = 8192
 
 
-def write_with_deadline(stream: Any, payload: bytes, deadline: float | None) -> str | None:
+def write_with_deadline(stream: _HasFileno, payload: bytes, deadline: float | None) -> str | None:
     """Write to a child pipe without letting a blocked child stall the organizer.
 
     Returns an error string on timeout/broken pipe, else None.
@@ -86,10 +134,8 @@ def write_with_deadline(stream: Any, payload: bytes, deadline: float | None) -> 
             except (BrokenPipeError, OSError, ValueError):
                 return "process pipe broken"
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.set_blocking(fd, was_blocking)
-        except OSError:
-            pass
     return None
 
 
@@ -106,18 +152,19 @@ def build_outcome(state: GameState) -> JsonDict:
 def baseline_action(state: GameState, seat: int, agent: BaselineAgent) -> EngineAction:
     """Select an in-process baseline action with deterministic fallback."""
     obs = engine.observe(state, seat)
-    try:
+    action: EngineAction | None = None
+    with contextlib.suppress(Exception):
         aid = agent.select(obs)
         action = engine.engine_action_from_id(state, seat, aid)
-    except Exception:  # pylint: disable=broad-exception-caught  # noqa: BLE001 -- baseline fault -> fallback
-        action = None
     if action is None:
         action = engine.fallback_action(state)
-    assert action is not None
+    if action is None:
+        msg = "no legal action in non-terminal state"
+        raise AssertionError(msg)
     return action
 
 
-def maybe_accept_checkpoint(checkpoints: dict[int, Any], seat: int, checkpoint: Any) -> None:
+def maybe_accept_checkpoint(checkpoints: dict[int, Any], seat: int, checkpoint: object) -> None:
     """Record an initialize checkpoint unless one is already accepted.
 
     A restart's ``initialize`` response must never replace the last accepted
@@ -134,11 +181,11 @@ class GameStats:
     """Per-game fault/latency/checkpoint accounting shared by both runners."""
 
     checkpoints: dict[int, Any] = field(default_factory=dict)
-    fallbacks: dict[int, int] = field(default_factory=lambda: {s: 0 for s in range(4)})
-    restarts: dict[int, int] = field(default_factory=lambda: {s: 0 for s in range(4)})
+    fallbacks: dict[int, int] = field(default_factory=lambda: dict.fromkeys(range(4), 0))
+    restarts: dict[int, int] = field(default_factory=lambda: dict.fromkeys(range(4), 0))
     faults: list[JsonDict] = field(default_factory=list)
     latencies: dict[int, list[float]] = field(default_factory=lambda: {s: [] for s in range(4)})
-    decisions: dict[int, int] = field(default_factory=lambda: {s: 0 for s in range(4)})
+    decisions: dict[int, int] = field(default_factory=lambda: dict.fromkeys(range(4), 0))
     req_counter: int = 0
 
     def next_rid(self, game_id: str) -> str:
@@ -151,9 +198,6 @@ class GameStats:
         self.faults.append({"seat": seat, "stage": stage, "error": error})
 
 
-# pylint: disable=too-many-instance-attributes
-# A session inherently holds the child process, its I/O queues/threads,
-# retained stderr, liveness, generation, and cleanup state.
 class ProcSession:
     """One agent execution (one container/process lifetime).
 
@@ -164,26 +208,23 @@ class ProcSession:
     executions for one seat.
     """
 
-    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def __init__(
         self,
         cmd: list[str],
         game_id: str,
         seat: int,
         backend: str = "subprocess",
-        cwd: CwdType = None,
-        env: EnvType = None,
-        text: bool = False,
-        bufsize: int = 0,
+        **options: Unpack[SessionOptions],
     ) -> None:
         """Create (but do not start) a session for one seat."""
         self.cmd = cmd
         self.game_id = game_id
         self.seat = seat
         self.backend = backend
-        self.cwd = cwd
-        self.env = env
-        self._text = text
-        self._bufsize = bufsize
+        self.cwd = options.get("cwd")
+        self.env = options.get("env")
+        self._text = options.get("text", False)
+        self._bufsize = options.get("bufsize", 0)
         self.proc: subprocess.Popen[Any] | None = None
         self._lines: queue.Queue[Any] = queue.Queue()
         self._stderr_buf = bytearray()
@@ -197,7 +238,7 @@ class ProcSession:
 
     def spawn(
         self, request_id: str, max_turns: int, timeout: float, deadline: float | None = None
-    ) -> tuple[Any, str | None]:
+    ) -> tuple[object, str | None]:
         """Start the process and run the initialize handshake."""
         self._gen += 1
         self._cleanup_locked()
@@ -209,26 +250,32 @@ class ProcSession:
         if popen_error is not None:
             return KEEP, popen_error
         self.alive = True
-        assert self.proc is not None
-        assert self.proc.stdout is not None and self.proc.stderr is not None
-        self._start_io_threads(self.proc.stdout, self.proc.stderr)
+        if self.proc is None:
+            msg = "process missing after successful launch"
+            raise AssertionError(msg)
+        stdout, stderr = self.proc.stdout, self.proc.stderr
+        if stdout is None or stderr is None:
+            msg = "process pipes missing after successful launch"
+            raise AssertionError(msg)
+        self._start_io_threads(stdout, stderr)
         return self._initialize_handshake(request_id, max_turns, timeout, deadline)
 
-    def request_act(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    def request_act(
         self,
         observation: JsonDict,
-        checkpoint: Checkpoint,
+        checkpoint: object,
         request_id: str,
-        legal_ids: set[str],
-        timeout: float,
-        game_id: str,
-        deadline: float | None = None,
-        started_at: float | None = None,
-    ) -> tuple[str | None, Any, str | None, float]:
+        **options: Unpack[_ActOptions],
+    ) -> tuple[str | None, object, str | None, float]:
         """Send one act request.
 
         Returns (action_id|None, checkpoint|KEEP, fault|None, latency).
         """
+        legal_ids = options["legal_ids"]
+        timeout = options["timeout"]
+        game_id = options["game_id"]
+        deadline = options.get("deadline")
+        started_at = options.get("started_at")
         if not self.alive:
             return None, KEEP, "process not alive", 0.0
         msg = protocol.build_act(game_id, request_id, observation, checkpoint)
@@ -249,7 +296,9 @@ class ProcSession:
             return None, KEEP, response_error, latency
         new_state = reply.get("agent_state")
         action_id = reply["action_id"]
-        assert isinstance(action_id, str)
+        if not isinstance(action_id, str):
+            err = "agent action id must be a string"
+            raise TypeError(err)
         return action_id, (new_state if new_state is not None else KEEP), None, latency
 
     def notify_game_over(
@@ -304,7 +353,6 @@ class ProcSession:
 
     def _launch_process(self) -> str | None:
         """Spawn the child process; return an error string on failure."""
-        # pylint: disable=consider-using-with
         # Lifetime spans many decisions plus restarts; cleanup owns reaping.
         try:
             self.proc = subprocess.Popen(
@@ -324,7 +372,7 @@ class ProcSession:
 
     def _initialize_handshake(
         self, request_id: str, max_turns: int, timeout: float, deadline: float | None
-    ) -> tuple[Any, str | None]:
+    ) -> tuple[object, str | None]:
         """Run initialize → ready and return (checkpoint|KEEP, fault|None)."""
         msg = protocol.build_initialize(self.game_id, self.seat, request_id, max_turns)
         deadline = deadline if deadline is not None else time.monotonic() + timeout
@@ -343,75 +391,76 @@ class ProcSession:
         state = reply.get("agent_state")
         return (state if state is not None else KEEP), None
 
-    def _start_io_threads(self, out: Any, err: Any) -> None:
+    def _start_io_threads(self, out: _HasFileno, err: _ReadablePipe) -> None:
         """Start generation-bound stdout reader and stderr drainer threads."""
         # Bind the queue at thread start so late output from a killed
         # generation can never leak into its replacement's queue.
         current_queue = self._lines
         stderr_buf = self._stderr_buf
-
-        def enqueue(item: Any) -> bool:
-            """Queue one line; collapse overflow to a single limit sentinel."""
-            try:
-                current_queue.put_nowait(item)
-                return True
-            except queue.Full:
-                self._output_overflow = True
-                try:
-                    current_queue.put_nowait(OUTPUT_LIMIT)
-                except queue.Full:
-                    pass
-                return False
-
-        def read_loop() -> None:
-            """Pump framed stdout lines into the generation-bound queue."""
-            pending = b""
-            try:
-                while True:
-                    chunk = os.read(out.fileno(), READ_CHUNK)
-                    if not chunk:
-                        break
-                    pending += chunk
-                    if b"\n" not in pending and len(pending) > protocol.MAX_PROTOCOL_LINE:
-                        enqueue(OUTPUT_LIMIT)
-                        return
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        if len(line) + 1 > protocol.MAX_PROTOCOL_LINE:
-                            enqueue(OUTPUT_LIMIT)
-                            return
-                        if not enqueue(line + b"\n"):
-                            return
-                if pending:
-                    if len(pending) > protocol.MAX_PROTOCOL_LINE:
-                        enqueue(OUTPUT_LIMIT)
-                    else:
-                        enqueue(pending)
-            finally:
-                enqueue(None)
-
-        def drain() -> None:
-            """Retain bounded stderr for post-game diagnostics."""
-            try:
-                while True:
-                    chunk = err.read(65536)
-                    if not chunk:
-                        break
-                    data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8", "replace")
-                    stderr_buf.extend(data)
-                    if len(stderr_buf) > protocol.MAX_STDERR_PER_GAME:
-                        del stderr_buf[: len(stderr_buf) - protocol.MAX_STDERR_PER_GAME]
-            except (OSError, ValueError):
-                pass
-
-        self._reader = threading.Thread(target=read_loop, daemon=True)
-        self._drainer = threading.Thread(target=drain, daemon=True)
+        self._reader = threading.Thread(
+            target=self._read_stdout, args=(out, current_queue), daemon=True
+        )
+        self._drainer = threading.Thread(
+            target=self._read_stderr, args=(err, stderr_buf), daemon=True
+        )
         self._reader.start()
         self._drainer.start()
 
+    def _enqueue(self, current_queue: queue.Queue[Any], item: object) -> bool:
+        """Queue one line; collapse overflow to a single limit sentinel."""
+        try:
+            current_queue.put_nowait(item)
+        except queue.Full:
+            self._output_overflow = True
+            with contextlib.suppress(queue.Full):
+                current_queue.put_nowait(OUTPUT_LIMIT)
+            return False
+        return True
+
+    def _read_stdout(self, out: _HasFileno, current_queue: queue.Queue[Any]) -> None:
+        """Pump framed stdout lines into the generation-bound queue."""
+        pending = b""
+        try:
+            while True:
+                chunk = os.read(out.fileno(), READ_CHUNK)
+                if not chunk:
+                    break
+                pending += chunk
+                if b"\n" not in pending and len(pending) > protocol.MAX_PROTOCOL_LINE:
+                    self._enqueue(current_queue, OUTPUT_LIMIT)
+                    return
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if len(line) + 1 > protocol.MAX_PROTOCOL_LINE:
+                        self._enqueue(current_queue, OUTPUT_LIMIT)
+                        return
+                    if not self._enqueue(current_queue, line + b"\n"):
+                        return
+            if pending:
+                if len(pending) > protocol.MAX_PROTOCOL_LINE:
+                    self._enqueue(current_queue, OUTPUT_LIMIT)
+                else:
+                    self._enqueue(current_queue, pending)
+        finally:
+            self._enqueue(current_queue, None)
+
+    def _read_stderr(self, err: _ReadablePipe, stderr_buf: bytearray) -> None:
+        """Retain bounded stderr for post-game diagnostics."""
+        with contextlib.suppress(OSError, ValueError):
+            while True:
+                chunk = err.read(65536)
+                if not chunk:
+                    break
+                data = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8", "replace")
+                stderr_buf.extend(data)
+                if len(stderr_buf) > protocol.MAX_STDERR_PER_GAME:
+                    del stderr_buf[: len(stderr_buf) - protocol.MAX_STDERR_PER_GAME]
+
     def _send(self, msg: JsonDict, deadline: float | None = None) -> str | None:
         """Serialize and deadline-write one organizer message."""
-        assert self.proc is not None and self.proc.stdin is not None
+        if self.proc is None or self.proc.stdin is None:
+            err = "process stdin unavailable"
+            raise AssertionError(err)
         try:
             line = protocol.dumps_line(msg)
         except ValueError:
@@ -445,11 +494,24 @@ class ProcSession:
         if proc is None:
             return
         self._cleanup_error = None
-        try:
+        with contextlib.suppress(OSError, ValueError):
             if proc.stdin is not None:
                 proc.stdin.close()
-        except (OSError, ValueError):
-            pass
+        self._terminate_process(proc)
+        if proc.poll() is None:
+            self._cleanup_error = self._cleanup_error or "process remained alive after cleanup"
+            self.proc = proc
+        else:
+            self.proc = None
+        for thread in (reader, drainer):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1)
+        if any(t is not None and t.is_alive() for t in (reader, drainer)):
+            self._cleanup_error = self._cleanup_error or "I/O reader did not exit"
+        self._extra_cleanup()
+
+    def _terminate_process(self, proc: subprocess.Popen[Any]) -> None:
+        """Stop a child, escalating to SIGKILL on the process group."""
         try:
             proc.terminate()
             proc.wait(timeout=2)
@@ -464,32 +526,26 @@ class ProcSession:
                 self._cleanup_error = "failed to terminate process"
             except subprocess.TimeoutExpired:
                 self._cleanup_error = "process remained alive after kill"
-        if proc.poll() is None:
-            self._cleanup_error = self._cleanup_error or "process remained alive after cleanup"
-            self.proc = proc
-        else:
-            self.proc = None
-        for thread in (reader, drainer):
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=1)
-        if any(t is not None and t.is_alive() for t in (reader, drainer)):
-            self._cleanup_error = self._cleanup_error or "I/O reader did not exit"
-        self._extra_cleanup()
 
     def _extra_cleanup(self) -> None:
         """Backend-specific cleanup hook (Docker container removal)."""
-        if self.backend == "docker":
-            try:
-                completed = subprocess.run(
-                    ["docker", "rm", "-f", self.container_name],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-                if completed.returncode not in (0, 1):
-                    self._cleanup_error = self._cleanup_error or "docker container cleanup failed"
-            except (OSError, subprocess.SubprocessError):
+        if self.backend != "docker":
+            return
+        exe = shutil.which("docker")
+        if exe is None:
+            self._cleanup_error = self._cleanup_error or "docker container cleanup failed"
+            return
+        try:
+            completed = subprocess.run(
+                [exe, "rm", "-f", self.container_name],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if completed.returncode not in (0, 1):
                 self._cleanup_error = self._cleanup_error or "docker container cleanup failed"
+        except (OSError, subprocess.SubprocessError):
+            self._cleanup_error = self._cleanup_error or "docker container cleanup failed"
 
 
 def run_initial_handshakes(
@@ -507,11 +563,16 @@ def current_decision(state: GameState) -> tuple[int, JsonDict, set[str]]:
     """Return the current (seat, observation, legal action ids) triple."""
     seat = state.current_seat
     obs = engine.observe(state, seat)
-    legal_ids = {a["action_id"] for a in obs["legal_actions"]}
+    legal_actions = obs["legal_actions"]
+    legal_ids = (
+        {cast("JsonDict", a)["action_id"] for a in legal_actions}
+        if isinstance(legal_actions, list)
+        else set()
+    )
     return seat, obs, legal_ids
 
 
-def record_spawn_result(stats: GameStats, seat: int, checkpoint: Any, fault: str | None) -> bool:
+def record_spawn_result(stats: GameStats, seat: int, checkpoint: object, fault: str | None) -> bool:
     """Record an ensure_spawn outcome; return False when the spawn failed."""
     if fault is not None:
         stats.record_fault(seat, "initialize", fault)
@@ -523,8 +584,9 @@ def record_spawn_result(stats: GameStats, seat: int, checkpoint: Any, fault: str
 def apply_fallback_keep(
     state: GameState,
     action: EngineAction,
-    fallback_used: bool,
     transition: Transition,
+    *,
+    fallback_used: bool,
 ) -> None:
     """End a fallback no-play turn immediately with a keep.
 
@@ -534,127 +596,110 @@ def apply_fallback_keep(
     """
     if fallback_used and action.type == "draw" and state.phase == engine.AFTER_DRAW:
         kept = engine.step(state, EngineAction(type="keep"))
-        assert kept.ok, f"fallback keep failed: {kept.error}"
-        try:
+        if not kept.ok:
+            msg = f"fallback keep failed: {kept.error}"
+            raise AssertionError(msg)
+        with contextlib.suppress(AttributeError):
             transition.events.extend(kept.events)
             transition.outcome = kept.outcome
-        except AttributeError:
-            pass
 
 
-def decide_protocol_action(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+@dataclass
+class DriveContext:
+    """Shared per-game context threaded through the protocol game loop."""
+
+    game_id: str
+    protocol_seats: set[int]
+    sessions: dict[int, ProcSession]
+    stats: GameStats
+    decision_timeout: float
+    ensure_spawn: Callable[..., bool]
+    baseline_fn: Callable[..., tuple[EngineAction, bool]]
+    chaos_kill: dict[int, list[int]]
+    step_guard: int
+    guard_message: str
+
+
+def decide_protocol_action(
     state: GameState,
-    game_id: str,
     seat: int,
     obs: JsonDict,
     legal_ids: set[str],
-    sessions: dict[int, ProcSession],
-    stats: GameStats,
-    decision_timeout: float,
-    ensure_spawn: Callable[..., bool],
-    chaos_kill: dict[int, list[int]] | None = None,
+    ctx: DriveContext,
 ) -> tuple[EngineAction, bool]:
     """Run one protocol decision with restart, deadline, fallback, and checkpoint rules.
 
-    ``ensure_spawn`` is ``(seat, deadline) -> bool`` and already records its
-    own initialize faults plus checkpoint acceptance. Returns (action, fallback_used).
-    A restart plus request delivery plus response receipt share one absolute
-    deadline, so all pieces must stay together here.
+    ``ctx.ensure_spawn`` is ``(seat, deadline) -> bool`` and already records
+    its own initialize faults plus checkpoint acceptance. Returns
+    (action, fallback_used). A restart plus request delivery plus response
+    receipt share one absolute deadline, so all pieces must stay together here.
     """
-    chaos: dict[int, list[int]] = chaos_kill or {}
-    action: EngineAction | None = None
-    fallback_used = False
+    stats = ctx.stats
     decision_started = time.monotonic()
-    decision_deadline = decision_started + decision_timeout
+    decision_deadline = decision_started + ctx.decision_timeout
     stats.decisions[seat] += 1
-    if stats.decisions[seat] in (chaos.get(seat) or []):
-        if seat in sessions:
-            sessions[seat].kill()
+    if stats.decisions[seat] in (ctx.chaos_kill.get(seat) or []):
+        if seat in ctx.sessions:
+            ctx.sessions[seat].kill()
         stats.record_fault(seat, "chaos-kill", "injected crash")
-    sess = sessions.get(seat)
+    sess = ctx.sessions.get(seat)
     if sess is None or not sess.alive:
         stats.restarts[seat] += 1
-        if not ensure_spawn(seat, decision_deadline):
-            action = engine.fallback_action(state)
-            assert action is not None
+        if not ctx.ensure_spawn(seat, decision_deadline):
             stats.fallbacks[seat] += 1
-            fallback_used = True
             stats.record_fault(seat, "respawn-failed", "handshake failed")
             stats.latencies[seat].append(time.monotonic() - decision_started)
-        else:
-            sess = sessions[seat]
-    if action is None:
-        assert sess is not None
-        checkpoint = stats.checkpoints.get(seat)
-        aid, new_cp, fault, latency = sess.request_act(
-            obs,
-            checkpoint,
-            stats.next_rid(game_id),
-            legal_ids,
-            decision_timeout,
-            game_id,
-            deadline=decision_deadline,
-            started_at=decision_started,
-        )
-        stats.latencies[seat].append(latency)
-        if fault is not None:
-            stats.fallbacks[seat] += 1
-            fallback_used = True
-            stats.record_fault(seat, "act", fault)
-            action = engine.fallback_action(state)
-            assert action is not None
-        else:
-            assert aid is not None
-            action = engine.engine_action_from_id(state, seat, aid)
-            assert action is not None  # validated legal
-            if new_cp is not KEEP:
-                stats.checkpoints[seat] = new_cp
-    assert action is not None
-    return action, fallback_used
+            fallback = _require(engine.fallback_action(state), "no fallback action available")
+            return fallback, True
+        sess = ctx.sessions[seat]
+    sess = _require(sess, "session missing after spawn")
+    checkpoint = stats.checkpoints.get(seat)
+    aid, new_cp, fault, latency = sess.request_act(
+        obs,
+        checkpoint,
+        stats.next_rid(ctx.game_id),
+        legal_ids=legal_ids,
+        timeout=ctx.decision_timeout,
+        game_id=ctx.game_id,
+        deadline=decision_deadline,
+        started_at=decision_started,
+    )
+    stats.latencies[seat].append(latency)
+    if fault is not None:
+        stats.fallbacks[seat] += 1
+        stats.record_fault(seat, "act", fault)
+        fallback = _require(engine.fallback_action(state), "no fallback action available")
+        return fallback, True
+    resolved = engine.engine_action_from_id(state, seat, _require(aid, "missing action id"))
+    action = _require(resolved, "validated action id did not resolve")
+    if new_cp is not KEEP:
+        stats.checkpoints[seat] = new_cp
+    return action, False
 
 
-def drive_game(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    state: GameState,
-    game_id: str,
-    protocol_seats: set[int],
-    sessions: dict[int, ProcSession],
-    stats: GameStats,
-    decision_timeout: float,
-    ensure_spawn: Callable[..., bool],
-    baseline_fn: Callable[..., tuple[EngineAction, bool]],
-    chaos_kill: dict[int, list[int]] | None = None,
-    step_guard: int = 100_000,
-    guard_message: str = "game step guard tripped",
-) -> None:
-    """Drive ``state`` to FINISHED, mutating ``sessions``/``stats`` in place.
+def drive_game(state: GameState, ctx: DriveContext) -> None:
+    """Drive ``state`` to FINISHED, mutating sessions/stats in place.
 
-    ``ensure_spawn`` is ``(seat, deadline) -> bool``; ``baseline_fn`` is
-    ``(state, seat) -> (action, fallback_used)``. Raises RuntimeError when
+    ``ctx.ensure_spawn`` is ``(seat, deadline) -> bool``; ``ctx.baseline_fn``
+    is ``(state, seat) -> (action, fallback_used)``. Raises RuntimeError when
     the step guard trips.
     """
     steps = 0
     while state.phase != engine.FINISHED:
         steps += 1
-        if steps > step_guard:
-            raise RuntimeError(guard_message)
+        if steps > ctx.step_guard:
+            raise RuntimeError(ctx.guard_message)
         seat, obs, legal_ids = current_decision(state)
         fallback_used = False
-        if seat in protocol_seats:
-            action, fallback_used = decide_protocol_action(
-                state,
-                game_id,
-                seat,
-                obs,
-                legal_ids,
-                sessions,
-                stats,
-                decision_timeout,
-                ensure_spawn,
-                chaos_kill,
-            )
+        if seat in ctx.protocol_seats:
+            action, fallback_used = decide_protocol_action(state, seat, obs, legal_ids, ctx)
         else:
-            action, fallback_used = baseline_fn(state, seat)
-        assert action is not None
+            action, fallback_used = ctx.baseline_fn(state, seat)
+        if action is None:
+            msg = "decision produced no action"
+            raise AssertionError(msg)
         transition = engine.step(state, action)
-        assert transition.ok, f"game produced invalid action: {transition.error}"
-        apply_fallback_keep(state, action, fallback_used, transition)
+        if not transition.ok:
+            msg = f"game produced invalid action: {transition.error}"
+            raise AssertionError(msg)
+        apply_fallback_keep(state, action, transition, fallback_used=fallback_used)

@@ -26,15 +26,13 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from . import engine
 from .agent_session import (
-    BaselineAgent,
-    CwdType,
-    EnvType,
+    DriveContext,
     GameStats,
-    JsonDict,
     ProcSession,
     baseline_action,
     build_outcome,
@@ -43,29 +41,48 @@ from .agent_session import (
     run_initial_handshakes,
 )
 from .engine import EngineAction, GameConfig, GameState
-from .gpu import probe_gpu
+from .gpu import GpuReport, probe_gpu
 from .resources import AdmissionController, MatchResources
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from .agent_session import (
+        BaselineAgent,
+        CwdType,
+        EnvType,
+        JsonDict,
+        SessionOptions,
+    )
 
 __all__ = [
     "BackendUnavailable",
+    "BackendUnavailableError",
     "MatchResult",
     "MatchWorker",
     "SeatSession",
     "SeatSpec",
     "WorkerUnhealthy",
+    "WorkerUnhealthyError",
     "build_docker_command",
     "docker_daemon_ok",
     "run_matches_concurrent",
     "seat_command",
 ]
 
+_GPU_QUIESCE_MIB = 256
 
-class BackendUnavailable(RuntimeError):
+
+class BackendUnavailableError(RuntimeError):
     """Infrastructure fault (daemon down, GPU lost): abort, do not fallback."""
 
 
-class WorkerUnhealthy(RuntimeError):
+class WorkerUnhealthyError(RuntimeError):
     """Worker must stop scheduling: resources did not quiesce after cleanup."""
+
+
+BackendUnavailable = BackendUnavailableError
+WorkerUnhealthy = WorkerUnhealthyError
 
 
 # ---------------------------------------------------------------------------
@@ -83,17 +100,27 @@ class SeatSession(ProcSession):
     executions for one seat.
     """
 
-    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def __init__(
         self,
         cmd: list[str],
         game_id: str,
         seat: int,
         backend: str,
-        cwd: CwdType = None,
-        env: EnvType = None,
+        **options: Unpack[SessionOptions],
     ) -> None:
         """Create (but do not start) a session for one seat and backend."""
-        super().__init__(cmd, game_id, seat, backend=backend, cwd=cwd, env=env)
+        super().__init__(cmd, game_id, seat, backend, **options)
+
+
+@dataclass
+class _MatchContext:
+    """Mutable per-match state shared by the spawn helper and the game loop."""
+
+    specs: dict[int, SeatSpec]
+    game_id: str
+    max_turns: int
+    sessions: dict[int, ProcSession]
+    stats: GameStats
 
 
 # ---------------------------------------------------------------------------
@@ -101,14 +128,19 @@ class SeatSession(ProcSession):
 # ---------------------------------------------------------------------------
 
 
-def build_docker_command(  # pylint: disable=too-many-arguments
+class _DockerOptions(TypedDict):
+    """Keyword fields of a Docker agent container command."""
+
+    gpu: bool
+    game_id: str
+
+
+def build_docker_command(
     image: str,
     entrypoint: list[str],
     seat: int,
     resources: MatchResources,
-    *,
-    gpu: bool,
-    game_id: str,
+    **options: Unpack[_DockerOptions],
 ) -> list[str]:
     """Pure constructor for the agent container command (tested without daemon).
 
@@ -116,10 +148,14 @@ def build_docker_command(  # pylint: disable=too-many-arguments
     /tmp, CPU/RAM/pids limits, no host secrets/env, only required GPU.
     Stdio stays attached (-i) for the newline-JSON protocol.
     """
+    gpu = options["gpu"]
+    game_id = options["game_id"]
     if not image:
-        raise ValueError("image is required")
+        msg = "image is required"
+        raise ValueError(msg)
     if not entrypoint:
-        raise ValueError("entrypoint is required")
+        msg = "entrypoint is required"
+        raise ValueError(msg)
     name = f"triad-uno-{game_id}-s{seat}"
     cmd = ["docker", "run", "--rm", "-i", "--name", name]
     cmd += resources.docker_flags(gpu=gpu)
@@ -134,13 +170,13 @@ def docker_daemon_ok(timeout: float = 5.0) -> bool:
         return False
     try:
         proc = subprocess.run([exe, "info"], capture_output=True, timeout=timeout, check=False)
-        return not proc.returncode
     except (OSError, subprocess.SubprocessError):
         return False
+    return not proc.returncode
 
 
 @dataclass
-class SeatSpec:  # pylint: disable=too-many-instance-attributes
+class SeatSpec:
     """Per-seat backend selection for one match."""
 
     seat: int
@@ -157,13 +193,15 @@ def seat_command(spec: SeatSpec, resources: MatchResources, game_id: str) -> lis
     """Resolve a seat spec to an argv list for its backend."""
     if spec.backend == "subprocess":
         if not spec.cmd:
-            raise ValueError(f"seat {spec.seat}: subprocess backend needs cmd")
+            msg = f"seat {spec.seat}: subprocess backend needs cmd"
+            raise ValueError(msg)
         return list(spec.cmd)
     if spec.backend == "docker":
         return build_docker_command(
             spec.image, spec.entrypoint, spec.seat, resources, gpu=spec.gpu, game_id=game_id
         )
-    raise ValueError(f"seat {spec.seat}: unknown backend {spec.backend!r}")
+    msg = f"seat {spec.seat}: unknown backend {spec.backend!r}"
+    raise ValueError(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +210,7 @@ def seat_command(spec: SeatSpec, resources: MatchResources, game_id: str) -> lis
 
 
 @dataclass
-class MatchResult:  # pylint: disable=too-many-instance-attributes
+class MatchResult:
     """Finished-match accounting (placements, faults, timing, diagnostics)."""
 
     game_id: str
@@ -198,12 +236,12 @@ class MatchWorker:
         self,
         resources: MatchResources | None = None,
         admission: AdmissionController | None = None,
-        baselines: dict[int, BaselineAgent] | None = None,
+        baselines: Mapping[int, BaselineAgent] | None = None,
     ) -> None:
         """Create a worker with fixed resources, admission, and baselines."""
         self.resources = resources or MatchResources()
         self.admission = admission or AdmissionController(self.resources)
-        self.baselines = baselines or {}
+        self.baselines: Mapping[int, BaselineAgent] = baselines or {}
         self.unhealthy_reason: str | None = None
 
     @property
@@ -216,7 +254,93 @@ class MatchWorker:
         if self.unhealthy_reason is None:
             self.unhealthy_reason = reason
 
-    def run_match(  # pylint: disable=too-many-locals,too-many-statements
+    def _check_ready(self, specs: dict[int, SeatSpec]) -> None:
+        """Reject unhealthy workers, impossible resources, and missing daemons."""
+        if not self.healthy:
+            reason = self.unhealthy_reason or "worker unhealthy"
+            raise WorkerUnhealthyError(reason)
+        static_err = self.admission.check_static()
+        if static_err is not None:
+            msg = f"resource config rejected: {static_err}"
+            raise ValueError(msg)
+        for spec in specs.values():
+            if spec.backend == "docker" and not docker_daemon_ok():
+                msg = "docker daemon unreachable"
+                raise BackendUnavailableError(msg)
+
+    def _ensure_spawn(self, ctx: _MatchContext, seat: int, deadline: float | None = None) -> bool:
+        """Ensure a live session for one seat; return False on fault."""
+        if seat in ctx.sessions and ctx.sessions[seat].alive:
+            return True
+        try:
+            cmd = seat_command(ctx.specs[seat], self.resources, ctx.game_id)
+        except ValueError as exc:
+            ctx.stats.record_fault(seat, "initialize", str(exc))
+            return False
+        # Sequentialize startups to bound model-load spikes.
+        startup_wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self.admission.acquire_startup(timeout=startup_wait):
+            ctx.stats.record_fault(seat, "initialize", "startup admission deadline exceeded")
+            return False
+        try:
+            sess = SeatSession(
+                cmd,
+                ctx.game_id,
+                seat,
+                ctx.specs[seat].backend,
+                cwd=ctx.specs[seat].cwd,
+                env=ctx.specs[seat].env,
+            )
+            ctx.sessions[seat] = sess
+            if deadline is None:
+                startup_timeout = self.resources.startup_deadline_s
+            else:
+                startup_timeout = max(0.0, deadline - time.monotonic())
+            checkpoint, fault = sess.spawn(
+                ctx.stats.next_rid(ctx.game_id), ctx.max_turns, startup_timeout, deadline=deadline
+            )
+        finally:
+            self.admission.release_startup()
+        return record_spawn_result(ctx.stats, seat, checkpoint, fault)
+
+    def _baseline_fn(self, state: GameState, seat: int) -> tuple[EngineAction, bool]:
+        """Select a baseline action plus whether fallback policy applies."""
+        return self._baseline_action(state, seat), seat not in self.baselines
+
+    def _finalize(
+        self,
+        sessions: dict[int, ProcSession],
+        result: MatchResult | None,
+        gpu_before: GpuReport,
+    ) -> None:
+        """Kill sessions, verify cleanup/quiescence, and record GPU usage."""
+        for sess in sessions.values():
+            sess.kill()
+        lingering = [s for s, sess in sessions.items() if not sess.is_process_gone()]
+        gpu_after = probe_gpu()
+        cleanup_errors = {
+            s: sess.cleanup_error for s, sess in sessions.items() if sess.cleanup_error
+        }
+        if lingering or cleanup_errors:
+            self._mark_unhealthy(
+                f"execution cleanup failed: lingering={lingering} errors={cleanup_errors}"
+            )
+        # VRAM quiescence: if a GPU was visible and significantly more memory
+        # is used after cleanup with no other explanation, stop scheduling.
+        # The threshold avoids flapping on small allocator noise.
+        if gpu_before.available and gpu_after.available:
+            growth = gpu_after.used_mib - gpu_before.used_mib
+            still_running = any(not s.is_process_gone() for s in sessions.values())
+            if still_running and growth > _GPU_QUIESCE_MIB:
+                self._mark_unhealthy(f"GPU memory grew {growth}MiB with lingering processes")
+        if result is not None:
+            result.gpu_after = {
+                "available": gpu_after.available,
+                "tool": gpu_after.tool,
+                "used_mib": gpu_after.used_mib,
+            }
+
+    def run_match(
         self,
         seed: int,
         specs: dict[int, SeatSpec],
@@ -225,80 +349,38 @@ class MatchWorker:
         chaos_kill: dict[int, list[int]] | None = None,
     ) -> tuple[GameState, MatchResult]:
         """Run one four-agent game with deadlines, fallback, and cleanup."""
-        if not self.healthy:
-            raise WorkerUnhealthy(self.unhealthy_reason or "worker unhealthy")
-        static_err = self.admission.check_static()
-        if static_err is not None:
-            raise ValueError(f"resource config rejected: {static_err}")
-        # Docker seats need a live daemon: infra fault, not an agent fallback.
-        for spec in specs.values():
-            if spec.backend == "docker" and not docker_daemon_ok():
-                raise BackendUnavailable("docker daemon unreachable")
-
+        self._check_ready(specs)
         config = config or GameConfig()
         game_id = game_id or f"g{seed}"
-        chaos: dict[int, list[int]] = chaos_kill or {}
+        chaos = chaos_kill or {}
         gpu_before = probe_gpu()
         state = engine.new_game(config, seed)
         sessions: dict[int, ProcSession] = {}
-        result: MatchResult | None = None
         stats = GameStats()
-
-        def ensure_spawn(seat: int, deadline: float | None = None) -> bool:
-            """Ensure a live session for one seat; return False on fault."""
-            if seat in sessions and sessions[seat].alive:
-                return True
-            try:
-                cmd = seat_command(specs[seat], self.resources, game_id)
-            except ValueError as exc:
-                stats.record_fault(seat, "initialize", str(exc))
-                return False
-            # Sequentialize startups to bound model-load spikes.
-            startup_wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if not self.admission.acquire_startup(timeout=startup_wait):
-                stats.record_fault(seat, "initialize", "startup admission deadline exceeded")
-                return False
-            try:
-                sess = SeatSession(
-                    cmd,
-                    game_id,
-                    seat,
-                    specs[seat].backend,
-                    cwd=specs[seat].cwd,
-                    env=specs[seat].env,
-                )
-                sessions[seat] = sess
-                if deadline is None:
-                    startup_timeout = self.resources.startup_deadline_s
-                else:
-                    startup_timeout = max(0.0, deadline - time.monotonic())
-                checkpoint, fault = sess.spawn(
-                    stats.next_rid(game_id), config.max_turns, startup_timeout, deadline=deadline
-                )
-            finally:
-                self.admission.release_startup()
-            return record_spawn_result(stats, seat, checkpoint, fault)
-
-        def baseline_fn(game_state: GameState, seat: int) -> tuple[EngineAction, bool]:
-            """Select a baseline action plus whether fallback policy applies."""
-            return self._baseline_action(game_state, seat), seat not in self.baselines
-
+        ctx = _MatchContext(
+            specs=specs,
+            game_id=game_id,
+            max_turns=config.max_turns,
+            sessions=sessions,
+            stats=stats,
+        )
+        ensure_spawn = partial(self._ensure_spawn, ctx)
+        drive_ctx = DriveContext(
+            game_id=game_id,
+            protocol_seats=set(specs),
+            sessions=sessions,
+            stats=stats,
+            decision_timeout=self.resources.decision_deadline_s,
+            ensure_spawn=ensure_spawn,
+            baseline_fn=self._baseline_fn,
+            chaos_kill=chaos,
+            step_guard=100_000,
+            guard_message="match worker step guard tripped",
+        )
+        result: MatchResult | None = None
         try:
             run_initial_handshakes(set(specs), ensure_spawn, stats)
-
-            drive_game(
-                state,
-                game_id,
-                set(specs),
-                sessions,
-                stats,
-                self.resources.decision_deadline_s,
-                ensure_spawn,
-                baseline_fn,
-                chaos,
-                guard_message="match worker step guard tripped",
-            )
-
+            drive_game(state, drive_ctx)
             outcome = build_outcome(state)
             for seat, sess in sessions.items():
                 if sess.alive:
@@ -327,38 +409,16 @@ class MatchWorker:
             return state, result
         finally:
             # Cleanup always releases CPU/RAM/GPU reservations, even on error.
-            for sess in sessions.values():
-                sess.kill()
-            lingering = [s for s, sess in sessions.items() if not sess.is_process_gone()]
-            gpu_after = probe_gpu()
-            cleanup_errors = {
-                s: sess.cleanup_error for s, sess in sessions.items() if sess.cleanup_error
-            }
-            if lingering or cleanup_errors:
-                self._mark_unhealthy(
-                    f"execution cleanup failed: lingering={lingering} errors={cleanup_errors}"
-                )
-            # VRAM quiescence: if a GPU was visible and significantly more
-            # memory is used after cleanup with no other explanation, stop
-            # scheduling. Threshold avoids flapping on small allocator noise.
-            if gpu_before.available and gpu_after.available:
-                growth = gpu_after.used_mib - gpu_before.used_mib
-                still_running = any(not s.is_process_gone() for s in sessions.values())
-                if still_running and growth > 256:
-                    self._mark_unhealthy(f"GPU memory grew {growth}MiB with lingering processes")
-            if result is not None:
-                result.gpu_after = {
-                    "available": gpu_after.available,
-                    "tool": gpu_after.tool,
-                    "used_mib": gpu_after.used_mib,
-                }
+            self._finalize(sessions, result, gpu_before)
 
     def _baseline_action(self, state: GameState, seat: int) -> EngineAction:
         """Select a baseline action, falling back to the organizer policy."""
         agent = self.baselines.get(seat)
         if agent is None:
             action = engine.fallback_action(state)
-            assert action is not None
+            if action is None:
+                msg = "no fallback action available"
+                raise AssertionError(msg)
             return action
         return baseline_action(state, seat, agent)
 

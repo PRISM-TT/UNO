@@ -1,21 +1,21 @@
-# Triad Tactics — UNO platform (Triad UNO v1)
+# Triad Tactics — UNO evaluation engine (Triad UNO v1)
 
-Complete event platform: deterministic engine, participant SDK + protocol,
-four-agent execution, submission portal, practice queue, scheduled
-evaluation with standings and replays, organizer controls, runbook.
+Deterministic engine and evaluation platform: four-agent execution,
+submission validation, practice queue, scheduled evaluation with standings and
+replays, organizer controls, and the runbook. Participant-facing material
+(starter agent, Python/TypeScript SDK, quickstart, submission guide) lives in
+the separate **unoSDK** repository.
 
-- Engine + SDK + runner + match worker: `src/triad_uno/`
-- Wire contract: `src/triad_uno/schemas/*.json` (protocol v1.0)
+- Engine + runner + match worker: `src/triad_uno/`
+- Authoritative wire contract: `src/triad_uno/schemas/*.json` (protocol v1.0),
+  vendored by unoSDK
 - Ruleset: `docs/ruleset.md`
-- Participants: `docs/quickstart.md`, `docs/protocol.md`, `docs/training.md`,
-  `docs/submission.md`
 - Execution + isolation + GPU: `docs/match_worker.md`
 - Evaluation + scoring + operations: `docs/evaluation.md`, `docs/runbook.md`
-- Example agents: `examples/` (Python CPU, GPU-optional, stateful, Node)
 - Run tests: `uv run pytest`
 - Quick sim: `uv run triad-uno play --seed 1 --games 5`
-- Validate an agent: `uv run triad-uno validate-agent --cmd "uv run python examples/python_heuristic/agent.py" --games 3 --restart-test`
-- Four-agent match: `uv run triad-uno match --cmd "uv run python examples/python_heuristic/agent.py" --seats 0,1,2,3 --games 1`
+- Validate an agent: `uv run triad-uno validate-agent --cmd "uv run python /path/to/agent.py" --games 3 --restart-test`
+- Four-agent match: `uv run triad-uno match --cmd "uv run python /path/to/agent.py" --seats 0,1,2,3 --games 1`
 - GPU probe: `uv run triad-uno gpu-report`
 - Portal: `uv run triad-uno server --db data/triad.db --artifacts data/artifacts`
 - Worker: `uv run triad-uno worker --db data/triad.db --artifacts data/artifacts --worker-id w1`

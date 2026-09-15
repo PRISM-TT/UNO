@@ -19,18 +19,24 @@ WILD_DRAW_FOUR = "wild_draw_four"
 
 COLOURED_ACTIONS = (SKIP, REVERSE, DRAW_TWO)
 
+DECK_SIZE = 108
+
 
 @dataclass(frozen=True)
 class Card:
+    """One physical card with a globally unique uid (0..107)."""
+
     color: str | None  # None for wild / wild_draw_four
     kind: str
     value: int | None  # 0..9 for numbers, else None
     uid: int
 
-    def to_public_dict(self) -> dict:
+    def to_public_dict(self) -> dict[str, str | int | None]:
+        """Return the participant-safe public fields (no uid)."""
         return {"color": self.color, "kind": self.kind, "value": self.value}
 
     def describe(self) -> str:
+        """Return a short human-readable description of the card."""
         if self.kind == NUMBER:
             return f"{self.color} {self.value}"
         if self.kind in COLOURED_ACTIONS:
@@ -60,13 +66,18 @@ def build_canonical_deck() -> list[Card]:
     for _ in range(4):
         cards.append(Card(color=None, kind=WILD_DRAW_FOUR, value=None, uid=uid))
         uid += 1
-    assert len(cards) == 108, len(cards)
-    assert uid == 108
+    if len(cards) != DECK_SIZE:
+        msg = f"canonical deck has {len(cards)} cards, expected {DECK_SIZE}"
+        raise AssertionError(msg)
+    if uid != DECK_SIZE:
+        msg = f"canonical deck used {uid} uids, expected {DECK_SIZE}"
+        raise AssertionError(msg)
     return cards
 
 
 def hand_color_counts(hand: list[Card]) -> dict[str, int]:
-    counts = {c: 0 for c in COLORS}
+    """Count how many cards of each colour are present in a hand."""
+    counts = dict.fromkeys(COLORS, 0)
     for card in hand:
         if card.color in counts:
             counts[card.color] += 1
@@ -74,5 +85,6 @@ def hand_color_counts(hand: list[Card]) -> dict[str, int]:
 
 
 def most_common_color_first(hand: list[Card]) -> list[str]:
+    """Return all colours ordered by descending hand count, then fixed order."""
     counts = hand_color_counts(hand)
     return sorted(COLORS, key=lambda c: (-counts[c], COLOR_INDEX[c]))

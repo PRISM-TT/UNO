@@ -15,11 +15,13 @@ JsonDict = dict[str, Any]
 def _action_id(entry: JsonDict) -> str:
     """Extract a validated action id from one legal-action entry."""
     action_id = entry["action_id"]
-    assert isinstance(action_id, str)
+    if not isinstance(action_id, str):
+        msg = "legal action entry is missing a string action_id"
+        raise TypeError(msg)
     return action_id
 
 
-class RandomAgent:  # pylint: disable=too-few-public-methods
+class RandomAgent:
     """Uniform random baseline (seeded per instance)."""
 
     def __init__(self, seed: int = 0) -> None:
@@ -30,11 +32,12 @@ class RandomAgent:  # pylint: disable=too-few-public-methods
         """Return a random legal action id."""
         legal = observation["legal_actions"]
         if not legal:
-            raise RuntimeError("no legal actions")
+            msg = "no legal actions"
+            raise RuntimeError(msg)
         return _action_id(self.rng.choice(legal))
 
 
-class HeuristicAgent:  # pylint: disable=too-few-public-methods
+class HeuristicAgent:
     """Plays first non-wild in canonical order; keeps wilds; plays drawn cards.
 
     Canonical order already sorts numbers → actions → wild → WD4 with a0 as
@@ -51,7 +54,8 @@ class HeuristicAgent:  # pylint: disable=too-few-public-methods
         """Return the heuristic action id for an observation."""
         legal = observation["legal_actions"]
         if not legal:
-            raise RuntimeError("no legal actions")
+            msg = "no legal actions"
+            raise RuntimeError(msg)
         phase = observation["phase"]
         if phase == "CHOOSE_INITIAL_COLOR":
             return _action_id(legal[0])

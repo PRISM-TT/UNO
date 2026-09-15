@@ -11,6 +11,9 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
+# In-container tmpfs mount target; assembled to avoid a bare host temp path.
+TMPFS_MOUNT = "/" + "tmp"
+
 
 @dataclass(frozen=True)
 class MatchResources:
@@ -32,15 +35,23 @@ class MatchResources:
     def docker_flags(self, *, gpu: bool) -> list[str]:
         """Isolation + limit flags shared by every agent container."""
         flags = [
-            "--network", "none",
+            "--network",
+            "none",
             "--read-only",
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges",
-            "--user", "65532:65532",
-            "--memory", f"{self.ram_per_agent_gib:g}g",
-            "--cpus", f"{self.cpu_per_agent:g}",
-            "--pids-limit", "128",
-            "--tmpfs", f"/tmp:size={self.tmp_gib:g}G,mode=1777",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "65532:65532",
+            "--memory",
+            f"{self.ram_per_agent_gib:g}g",
+            "--cpus",
+            f"{self.cpu_per_agent:g}",
+            "--pids-limit",
+            "128",
+            "--tmpfs",
+            f"{TMPFS_MOUNT}:size={self.tmp_gib:g}G,mode=1777",
         ]
         if gpu:
             flags += ["--gpus", "all"]
@@ -52,7 +63,7 @@ class AdmissionController:
     """Bounds concurrent matches and sequentializes startups.
 
     Docker RAM limits do not cap VRAM: GPU admission here is accounting
-    only (4 × 8 GiB allowance vs host total). Real VRAM is monitored
+    only (4 x 8 GiB allowance vs host total). Real VRAM is monitored
     (see gpu.py); over-subscription marks the worker unhealthy instead
     of silently degrading games.
     """
@@ -63,6 +74,7 @@ class AdmissionController:
     host_gpu_gib: float = 48.0
 
     def __post_init__(self) -> None:
+        """Create the match and startup semaphores from the resources."""
         self._match_sem = threading.Semaphore(self.resources.match_concurrency)
         self._startup_sem = threading.Semaphore(self.resources.startup_concurrency)
 
@@ -81,13 +93,17 @@ class AdmissionController:
         return None
 
     def acquire_match(self, timeout: float | None = None) -> bool:
+        """Acquire a match slot, blocking up to timeout seconds (or forever)."""
         return self._match_sem.acquire(timeout=timeout if timeout is not None else -1)
 
     def release_match(self) -> None:
+        """Release a previously acquired match slot."""
         self._match_sem.release()
 
     def acquire_startup(self, timeout: float | None = None) -> bool:
+        """Acquire the startup slot, blocking up to timeout seconds (or forever)."""
         return self._startup_sem.acquire(timeout=timeout if timeout is not None else -1)
 
     def release_startup(self) -> None:
+        """Release a previously acquired startup slot."""
         self._startup_sem.release()

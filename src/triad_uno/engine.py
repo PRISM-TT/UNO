@@ -33,6 +33,10 @@ from .cards import (
 
 RULESET_VERSION = "triad-uno-v1"
 
+JsonDict = dict[str, object]
+
+SEATS = 4
+
 SETUP = "SETUP"
 CHOOSE_INITIAL_COLOR = "CHOOSE_INITIAL_COLOR"
 TURN = "TURN"
@@ -42,12 +46,16 @@ FINISHED = "FINISHED"
 
 @dataclass
 class GameConfig:
+    """Game rules knobs that affect one game's termination."""
+
     max_turns: int = 1000
     ruleset_version: str = RULESET_VERSION
 
 
 @dataclass
 class Outcome:
+    """Placement / draw outcome for a finished game."""
+
     placements: list[int]  # finish order; [] on pure draw; prefix on partial draw
     is_draw: bool
     unfinished: list[int]
@@ -56,6 +64,8 @@ class Outcome:
 
 @dataclass
 class GameState:
+    """Full mutable game state owned by the trusted engine."""
+
     config: GameConfig
     seed: int
     rng: random.Random
@@ -71,36 +81,44 @@ class GameState:
     finished_order: list[int] = field(default_factory=list)
     finished_set: set[int] = field(default_factory=set)
     outcome: Outcome | None = None
-    history: list[dict] = field(default_factory=list)
-    initial_seed_setup: dict = field(default_factory=dict)
+    history: list[JsonDict] = field(default_factory=list)
+    initial_seed_setup: JsonDict = field(default_factory=dict)
 
 
-# Engine-level actions (uid-based, deterministic, replay-safe).
-# Types: play | draw | keep | choose_color
 @dataclass(frozen=True)
 class EngineAction:
+    """One engine-level action (uid-based, deterministic, replay-safe).
+
+    Types are play, draw, keep, and choose_color.
+    """
+
     type: str
     card_uid: int | None = None
     color: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> JsonDict:
+        """Return the action as a plain JSON-serializable dict."""
         return {"type": self.type, "card_uid": self.card_uid, "color": self.color}
 
 
 @dataclass
 class Transition:
-    events: list[dict]
+    """Result of one step: events, outcome, and optional error."""
+
+    events: list[JsonDict]
     outcome: Outcome | None
     error: str | None = None
 
     @property
     def ok(self) -> bool:
+        """Return True when the step succeeded (no error)."""
         return self.error is None
 
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
 
 def _hand_sizes(state: GameState) -> list[int]:
     return [len(h) for h in state.hands]
@@ -146,18 +164,19 @@ def _playable_cards(state: GameState, seat: int) -> list[Card]:
 
 def _next_unfinished(state: GameState, seat: int, direction: int | None = None) -> int:
     d = state.direction if direction is None else direction
-    for _ in range(4):
-        seat = (seat + d) % 4
+    for _ in range(SEATS):
+        seat = (seat + d) % SEATS
         if seat not in state.finished_set:
             return seat
-    raise RuntimeError("no unfinished seats (game should have ended)")
+    msg = "no unfinished seats (game should have ended)"
+    raise RuntimeError(msg)
 
 
 def _remaining_unfinished(state: GameState) -> list[int]:
-    return [s for s in range(4) if s not in state.finished_set]
+    return [s for s in range(SEATS) if s not in state.finished_set]
 
 
-def _base_event(state: GameState, etype: str, seat: int | None) -> dict:
+def _base_event(state: GameState, etype: str, seat: int | None) -> JsonDict:
     return {
         "type": etype,
         "turn_number": state.turn_count + 1,  # 1-indexed current turn
@@ -208,10 +227,12 @@ def _card_category(card: Card) -> int:
 
 
 def order_play_cards(cards: list[Card]) -> list[Card]:
-    def key(c: Card):
+    """Return cards in canonical play order (category, colour, value, uid)."""
+
+    def key(c: Card) -> tuple[int, int, int, int]:
         return (
             _card_category(c),
-            COLOR_INDEX.get(c.color, 99),
+            COLOR_INDEX.get(c.color or "", 99),
             c.value if c.value is not None else _KIND_RANK.get(c.kind, 99),
             c.uid,
         )
@@ -230,8 +251,9 @@ def expand_play_actions(playable: list[Card], hand: list[Card]) -> list[EngineAc
     colour_pref = most_common_color_first(hand)
     for card in ordered:
         if card.kind in (WILD, WILD_DRAW_FOUR):
-            for col in colour_pref:
-                actions.append(EngineAction(type="play", card_uid=card.uid, color=col))
+            actions.extend(
+                EngineAction(type="play", card_uid=card.uid, color=col) for col in colour_pref
+            )
         else:
             actions.append(EngineAction(type="play", card_uid=card.uid, color=None))
     return actions
@@ -247,8 +269,9 @@ def fallback_action(state: GameState) -> EngineAction | None:
         # the fallback on a second play decision.
         return EngineAction(type="keep")
     if state.phase == CHOOSE_INITIAL_COLOR:
-        return EngineAction(type="choose_color",
-                            color=most_common_color_first(state.hands[state.current_seat])[0])
+        return EngineAction(
+            type="choose_color", color=most_common_color_first(state.hands[state.current_seat])[0]
+        )
     return legal[0]
 
 
@@ -256,7 +279,55 @@ def fallback_action(state: GameState) -> EngineAction | None:
 # construction
 # ---------------------------------------------------------------------------
 
+
+def _apply_initial_effects(state: GameState, initial: Card, selected: int) -> None:
+    if initial.kind == NUMBER:
+        state.current_seat = selected
+        state.phase = TURN
+    elif initial.kind == SKIP:
+        nxt = _next_unfinished(state, selected)
+        state.history.append(
+            {**_base_event(state, "initial_skip", None), "skipped": selected, "next_seat": nxt}
+        )
+        state.current_seat = nxt
+        state.phase = TURN
+    elif initial.kind == DRAW_TWO:
+        got = draw_cards(state, selected, 2)
+        nxt = _next_unfinished(state, selected)
+        state.history.append(
+            {
+                **_base_event(state, "initial_draw_two", None),
+                "penalized": selected,
+                "drawn": got,
+                "next_seat": nxt,
+            }
+        )
+        state.current_seat = nxt
+        state.phase = TURN
+    elif initial.kind == REVERSE:
+        state.direction = -1
+        starter = (selected - 1) % SEATS
+        # starter cannot be finished at setup; keep as computed
+        state.history.append(
+            {
+                **_base_event(state, "initial_reverse", None),
+                "selected": selected,
+                "next_seat": starter,
+            }
+        )
+        state.current_seat = starter
+        state.phase = TURN
+    elif initial.kind == WILD:
+        state.current_seat = selected
+        state.phase = CHOOSE_INITIAL_COLOR
+        state.active_color = None
+    else:  # pragma: no cover — WD4 looped out above
+        msg = "unreachable initial discard"
+        raise RuntimeError(msg)
+
+
 def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
+    """Deal and return a fresh game state for the given config and seed."""
     config = config or GameConfig()
     rng = random.Random(seed)
     deck = build_canonical_deck()
@@ -264,7 +335,7 @@ def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
     hands: list[list[Card]] = [[], [], [], []]
     draw_pile = deck
     for _ in range(7):
-        for s in range(4):
+        for s in range(SEATS):
             hands[s].append(draw_pile.pop())
 
     # initial discard (WD4 reshuffle rule)
@@ -277,14 +348,11 @@ def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
         reshuffles += 1
     discard_pile = [initial]
 
-    if initial.kind == WILD:
-        active_color = None
-    else:
-        active_color = initial.color
+    active_color = None if initial.kind == WILD else initial.color
 
-    selected = rng.randrange(4)
+    selected = rng.randrange(SEATS)
     direction = 1
-    history: list[dict] = []
+    history: list[JsonDict] = []
     state = GameState(
         config=config,
         seed=seed,
@@ -297,65 +365,43 @@ def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
         active_color=active_color,
         phase=TURN,
         history=history,
-        initial_seed_setup={"selected": selected, "initial": initial.to_public_dict(),
-                            "reshuffles": reshuffles},
+        initial_seed_setup={
+            "selected": selected,
+            "initial": initial.to_public_dict(),
+            "reshuffles": reshuffles,
+        },
     )
-    history.append({
-        "type": "game_start",
-        "turn_number": 0,
-        "seat": None,
-        "hand_sizes": _hand_sizes(state),
-        "draw_pile_size": len(draw_pile),
-        "selected_starter": selected,
-        "initial_discard": initial.to_public_dict(),
-    })
-    history.append({
-        "type": "initial_discard",
-        "turn_number": 0,
-        "seat": None,
-        "card": initial.to_public_dict(),
-        "hand_sizes": _hand_sizes(state),
-    })
+    history.append(
+        {
+            "type": "game_start",
+            "turn_number": 0,
+            "seat": None,
+            "hand_sizes": _hand_sizes(state),
+            "draw_pile_size": len(draw_pile),
+            "selected_starter": selected,
+            "initial_discard": initial.to_public_dict(),
+        }
+    )
+    history.append(
+        {
+            "type": "initial_discard",
+            "turn_number": 0,
+            "seat": None,
+            "card": initial.to_public_dict(),
+            "hand_sizes": _hand_sizes(state),
+        }
+    )
 
-    # apply initial-discard effects
-    if initial.kind == NUMBER:
-        state.current_seat = selected
-        state.phase = TURN
-    elif initial.kind == SKIP:
-        nxt = _next_unfinished(state, selected)
-        history.append({**_base_event(state, "initial_skip", None),
-                        "skipped": selected, "next_seat": nxt})
-        state.current_seat = nxt
-        state.phase = TURN
-    elif initial.kind == DRAW_TWO:
-        got = draw_cards(state, selected, 2)
-        nxt = _next_unfinished(state, selected)
-        history.append({**_base_event(state, "initial_draw_two", None),
-                        "penalized": selected, "drawn": got, "next_seat": nxt})
-        state.current_seat = nxt
-        state.phase = TURN
-    elif initial.kind == REVERSE:
-        state.direction = -1
-        starter = (selected - 1) % 4
-        # starter cannot be finished at setup; keep as computed
-        history.append({**_base_event(state, "initial_reverse", None),
-                        "selected": selected, "next_seat": starter})
-        state.current_seat = starter
-        state.phase = TURN
-    elif initial.kind == WILD:
-        state.current_seat = selected
-        state.phase = CHOOSE_INITIAL_COLOR
-        state.active_color = None
-    else:  # pragma: no cover — WD4 looped out above
-        raise RuntimeError("unreachable initial discard")
+    _apply_initial_effects(state, initial, selected)
     return state
 
 
 def copy_state(state: GameState) -> GameState:
+    """Return a deep copy of a game state."""
     return copy.deepcopy(state)
 
 
-def state_snapshot_key(state: GameState) -> dict:
+def state_snapshot_key(state: GameState) -> JsonDict:
     """Minimal deterministic snapshot for reproducibility tests."""
     return {
         "hands": sorted(sorted(c.uid for c in h) for h in state.hands),
@@ -375,44 +421,56 @@ def state_snapshot_key(state: GameState) -> dict:
 # legal actions + observation
 # ---------------------------------------------------------------------------
 
-def legal_actions(state: GameState) -> list[EngineAction]:
-    if state.phase == FINISHED:
+
+def _turn_actions(state: GameState) -> list[EngineAction]:
+    seat = state.current_seat
+    if seat in state.finished_set:  # defensive; advancement should skip
         return []
+    playable = _playable_cards(state, seat)
+    if playable:
+        return expand_play_actions(playable, state.hands[seat])
+    return [EngineAction(type="draw")]
+
+
+def _after_draw_actions(state: GameState) -> list[EngineAction]:
+    seat = state.current_seat
+    hand = state.hands[seat]
+    drawn = _find_card(hand, state.drawn_card_uid) if state.drawn_card_uid is not None else None
+    if drawn is None:
+        return [EngineAction(type="keep")]
+    top = state.discard_pile[-1]
+    if not is_card_playable(drawn, top, state.active_color, hand):
+        return [EngineAction(type="keep")]
+    actions: list[EngineAction] = [EngineAction(type="keep")]
+    if drawn.kind in (WILD, WILD_DRAW_FOUR):
+        actions.extend(
+            EngineAction(type="play", card_uid=drawn.uid, color=col)
+            for col in most_common_color_first(hand)
+        )
+    else:
+        actions.append(EngineAction(type="play", card_uid=drawn.uid, color=None))
+    return actions
+
+
+def legal_actions(state: GameState) -> list[EngineAction]:
+    """Return the legal engine actions for the current phase and seat."""
     if state.phase == CHOOSE_INITIAL_COLOR:
-        return [EngineAction(type="choose_color", color=c)
-                for c in most_common_color_first(state.hands[state.current_seat])]
+        return [
+            EngineAction(type="choose_color", color=c)
+            for c in most_common_color_first(state.hands[state.current_seat])
+        ]
     if state.phase == TURN:
-        seat = state.current_seat
-        if seat in state.finished_set:  # defensive; advancement should skip
-            return []
-        playable = _playable_cards(state, seat)
-        if playable:
-            return expand_play_actions(playable, state.hands[seat])
-        return [EngineAction(type="draw")]
+        return _turn_actions(state)
     if state.phase == AFTER_DRAW:
-        seat = state.current_seat
-        hand = state.hands[seat]
-        drawn = _find_card(hand, state.drawn_card_uid) if state.drawn_card_uid is not None else None
-        if drawn is None:
-            return [EngineAction(type="keep")]
-        top = state.discard_pile[-1]
-        if not is_card_playable(drawn, top, state.active_color, hand):
-            return [EngineAction(type="keep")]
-        actions: list[EngineAction] = [EngineAction(type="keep")]
-        if drawn.kind in (WILD, WILD_DRAW_FOUR):
-            for col in most_common_color_first(hand):
-                actions.append(EngineAction(type="play", card_uid=drawn.uid, color=col))
-        else:
-            actions.append(EngineAction(type="play", card_uid=drawn.uid, color=None))
-        return actions
+        return _after_draw_actions(state)
     return []
 
 
-def _card_view(card: Card, ref: str) -> dict:
+def _card_view(card: Card, ref: str) -> JsonDict:
     return {"card_ref": ref, "color": card.color, "kind": card.kind, "value": card.value}
 
 
-def observe(state: GameState, seat: int) -> dict:
+def observe(state: GameState, seat: int) -> JsonDict:
     """Per-seat filtered observation (the per-move broadcast to that seat).
 
     Contains: own current hand (local refs), played-card context (top discard),
@@ -420,12 +478,13 @@ def observe(state: GameState, seat: int) -> dict:
     drawn ref in AFTER_DRAW, and explicit legal actions with request-scoped
     ids a0.. in canonical order (a0 == fallback).
     """
-    if not 0 <= seat < 4:
-        raise ValueError("seat must be 0..3")
+    if not 0 <= seat < SEATS:
+        msg = "seat must be 0..3"
+        raise ValueError(msg)
     hand = state.hands[seat]
     ordered_hand = order_play_cards(list(hand))
     ref_by_uid: dict[int, str] = {}
-    hand_view = []
+    hand_view: list[JsonDict] = []
     for i, c in enumerate(ordered_hand):
         ref = f"h{i}"
         ref_by_uid[c.uid] = ref
@@ -434,21 +493,25 @@ def observe(state: GameState, seat: int) -> dict:
     legal = legal_actions(state) if seat == state.current_seat else []
     # Note: legal_actions() returns [] in FINISHED, so final observations
     # carry no legal actions for any seat by construction.
-    legal_view = []
+    legal_view: list[JsonDict] = []
     for i, a in enumerate(legal):
-        entry: dict = {"action_id": f"a{i}", "type": a.type}
+        entry: JsonDict = {"action_id": f"a{i}", "type": a.type}
         if a.card_uid is not None:
             entry["card_ref"] = ref_by_uid.get(a.card_uid)
-            c = _find_card(hand, a.card_uid)
-            if c is not None:
-                entry["card"] = c.to_public_dict()
+            card = _find_card(hand, a.card_uid)
+            if card is not None:
+                entry["card"] = card.to_public_dict()
         if a.color is not None:
             entry["color"] = a.color
         legal_view.append(entry)
 
     top = state.discard_pile[-1]
     drawn_ref = None
-    if state.phase == AFTER_DRAW and seat == state.current_seat and state.drawn_card_uid is not None:
+    if (
+        state.phase == AFTER_DRAW
+        and seat == state.current_seat
+        and state.drawn_card_uid is not None
+    ):
         drawn_ref = ref_by_uid.get(state.drawn_card_uid)
 
     return {
@@ -490,109 +553,288 @@ def engine_action_from_id(state: GameState, seat: int, action_id: str) -> Engine
 # step
 # ---------------------------------------------------------------------------
 
+
+def _validate_color_choice(state: GameState, action: EngineAction) -> str | None:
+    if state.phase != CHOOSE_INITIAL_COLOR:
+        return "choose_color only in CHOOSE_INITIAL_COLOR"
+    if action.color not in COLORS:
+        return "invalid colour choice"
+    return None
+
+
+def _validate_wild_color(card: Card, action: EngineAction) -> str | None:
+    if card.kind in (WILD, WILD_DRAW_FOUR):
+        if action.color not in COLORS:
+            return "wild requires colour choice"
+    elif action.color is not None:
+        return "non-wild must not set colour"
+    return None
+
+
+def _validate_turn_play(state: GameState, action: EngineAction, seat: int) -> str | None:
+    if action.card_uid is None:
+        return "play requires card_uid"
+    card = _find_card(state.hands[seat], action.card_uid)
+    if card is None:
+        return "card not in hand"
+    top = state.discard_pile[-1]
+    if not is_card_playable(card, top, state.active_color, state.hands[seat]):
+        return "card not legally playable"
+    return _validate_wild_color(card, action)
+
+
+def _validate_turn(state: GameState, action: EngineAction) -> str | None:
+    seat = state.current_seat
+    playable = _playable_cards(state, seat)
+    if not playable:
+        if action.type != "draw" or action.card_uid is not None:
+            return "must draw when no play is available"
+        return None
+    if action.type != "play":
+        return "must play when a play is available (restricted drawing)"
+    return _validate_turn_play(state, action, seat)
+
+
+def _validate_after_draw(state: GameState, action: EngineAction) -> str | None:
+    if action.type == "keep":
+        return None
+    if action.type != "play":
+        return "AFTER_DRAW expects play-drawn or keep"
+    uid = action.card_uid
+    if uid != state.drawn_card_uid:
+        return "only the drawn card may be played after a draw"
+    seat = state.current_seat
+    card = _find_card(state.hands[seat], uid) if uid is not None else None
+    if card is None:
+        return "drawn card not in hand"
+    top = state.discard_pile[-1]
+    if not is_card_playable(card, top, state.active_color, state.hands[seat]):
+        return "drawn card not playable"
+    return _validate_wild_color(card, action)
+
+
 def _validate(state: GameState, action: EngineAction) -> str | None:
     """Return error string or None if valid. No mutation here."""
     if state.phase == FINISHED:
         return "game already finished"
     if action.type == "choose_color":
-        if state.phase != CHOOSE_INITIAL_COLOR:
-            return "choose_color only in CHOOSE_INITIAL_COLOR"
-        if action.color not in COLORS:
-            return "invalid colour choice"
-        return None
+        return _validate_color_choice(state, action)
     if state.phase == CHOOSE_INITIAL_COLOR:
         return "expected choose_color"
     if state.phase == TURN:
-        seat = state.current_seat
-        playable = _playable_cards(state, seat)
-        if playable:
-            if action.type != "play":
-                return "must play when a play is available (restricted drawing)"
-            if action.card_uid is None:
-                return "play requires card_uid"
-            card = _find_card(state.hands[seat], action.card_uid)
-            if card is None:
-                return "card not in hand"
-            top = state.discard_pile[-1]
-            if not is_card_playable(card, top, state.active_color, state.hands[seat]):
-                return "card not legally playable"
-            if card.kind in (WILD, WILD_DRAW_FOUR):
-                if action.color not in COLORS:
-                    return "wild requires colour choice"
-            elif action.color is not None:
-                return "non-wild must not set colour"
-            return None
-        else:
-            if action.type != "draw" or action.card_uid is not None:
-                return "must draw when no play is available"
-            return None
+        return _validate_turn(state, action)
     if state.phase == AFTER_DRAW:
-        if action.type == "keep":
-            return None
-        if action.type != "play":
-            return "AFTER_DRAW expects play-drawn or keep"
-        if action.card_uid != state.drawn_card_uid:
-            return "only the drawn card may be played after a draw"
-        seat = state.current_seat
-        card = _find_card(state.hands[seat], action.card_uid)
-        if card is None:
-            return "drawn card not in hand"
-        top = state.discard_pile[-1]
-        if not is_card_playable(card, top, state.active_color, state.hands[seat]):
-            return "drawn card not playable"
-        if card.kind in (WILD, WILD_DRAW_FOUR):
-            if action.color not in COLORS:
-                return "wild requires colour choice"
-        elif action.color is not None:
-            return "non-wild must not set colour"
-        return None
+        return _validate_after_draw(state, action)
     return "unknown phase"
 
 
-def _finish_if_empty(state: GameState, seat: int, events: list[dict]) -> None:
+def _finish_if_empty(state: GameState, seat: int, events: list[JsonDict]) -> None:
     if len(state.hands[seat]) == 0 and seat not in state.finished_set:
         state.finished_set.add(seat)
         state.finished_order.append(seat)
-        events.append({**_base_event(state, "finish", seat),
-                       "placement": len(state.finished_order)})
+        events.append(
+            {**_base_event(state, "finish", seat), "placement": len(state.finished_order)}
+        )
 
 
-def _maybe_end_game(state: GameState, events: list[dict]) -> bool:
-    if len(state.finished_order) >= 3:
+def _maybe_end_game(state: GameState, events: list[JsonDict]) -> bool:
+    if len(state.finished_order) >= SEATS - 1:
         remaining = _remaining_unfinished(state)
         if remaining:
             # auto-place the last seat
             last = remaining[0]
-            if len(state.finished_order) == 3:
+            if len(state.finished_order) == SEATS - 1:
                 state.finished_set.add(last)
                 state.finished_order.append(last)
-                events.append({**_base_event(state, "finish_auto", last),
-                               "placement": 4})
-        state.outcome = Outcome(placements=list(state.finished_order),
-                                is_draw=False, unfinished=[], reason="all_placed")
+                events.append({**_base_event(state, "finish_auto", last), "placement": SEATS})
+        state.outcome = Outcome(
+            placements=list(state.finished_order), is_draw=False, unfinished=[], reason="all_placed"
+        )
         state.phase = FINISHED
-        events.append({**_base_event(state, "game_end", None),
-                       "placements": list(state.finished_order), "is_draw": False})
+        events.append(
+            {
+                **_base_event(state, "game_end", None),
+                "placements": list(state.finished_order),
+                "is_draw": False,
+            }
+        )
         return True
     return False
 
 
-def _check_turn_limit(state: GameState, events: list[dict]) -> bool:
+def _check_turn_limit(state: GameState, events: list[JsonDict]) -> bool:
     if state.turn_count >= state.config.max_turns and state.phase != FINISHED:
         finished = list(state.finished_order)
         unfinished = _remaining_unfinished(state)
         if not finished:
-            state.outcome = Outcome(placements=[], is_draw=True,
-                                    unfinished=unfinished, reason="turn_limit_empty")
+            state.outcome = Outcome(
+                placements=[], is_draw=True, unfinished=unfinished, reason="turn_limit_empty"
+            )
         else:
-            state.outcome = Outcome(placements=finished, is_draw=True,
-                                    unfinished=unfinished, reason="turn_limit_partial")
+            state.outcome = Outcome(
+                placements=finished,
+                is_draw=True,
+                unfinished=unfinished,
+                reason="turn_limit_partial",
+            )
         state.phase = FINISHED
-        events.append({**_base_event(state, "game_end", None),
-                       "placements": finished, "is_draw": True,
-                       "unfinished": unfinished, "reason": state.outcome.reason})
+        events.append(
+            {
+                **_base_event(state, "game_end", None),
+                "placements": finished,
+                "is_draw": True,
+                "unfinished": unfinished,
+                "reason": state.outcome.reason,
+            }
+        )
         return True
     return False
+
+
+def _step_choose_color(state: GameState, action: EngineAction) -> Transition:
+    if action.color not in COLORS:
+        msg = "validated colour choice missing"
+        raise AssertionError(msg)
+    events: list[JsonDict] = []
+    state.active_color = action.color
+    state.phase = TURN
+    events.append(
+        {**_base_event(state, "initial_color_choice", state.current_seat), "color": action.color}
+    )
+    _push_history_bulk(state, events)
+    return Transition(events=events, outcome=None)
+
+
+def _step_draw(state: GameState) -> Transition:
+    events: list[JsonDict] = []
+    seat = state.current_seat
+    got = draw_cards(state, seat, 1)
+    if got == 0:
+        events.append({**_base_event(state, "draw", seat), "drawn": 0})
+        state.turn_count += 1
+        if not _check_turn_limit(state, events):
+            state.current_seat = _next_unfinished(state, seat)
+        _push_history_bulk(state, events)
+        return Transition(events=events, outcome=state.outcome)
+    drawn_card = state.hands[seat][-1]
+    events.append({**_base_event(state, "draw", seat), "drawn": 1})
+    top = state.discard_pile[-1]
+    if is_card_playable(drawn_card, top, state.active_color, state.hands[seat]):
+        state.phase = AFTER_DRAW
+        state.drawn_card_uid = drawn_card.uid
+        # turn not yet completed; no advancement
+    else:
+        events.append({**_base_event(state, "keep_auto", seat)})
+        state.turn_count += 1
+        if not _check_turn_limit(state, events):
+            state.current_seat = _next_unfinished(state, seat)
+    _push_history_bulk(state, events)
+    return Transition(events=events, outcome=state.outcome)
+
+
+def _resolve_card_effects(
+    state: GameState, card: Card, seat: int, events: list[JsonDict]
+) -> tuple[int | None, int | None]:
+    if card.kind == DRAW_TWO:
+        recipient = _next_unfinished(state, seat)
+        got = draw_cards(state, recipient, 2)
+        events.append(
+            {
+                **_base_event(state, "penalty_draw", recipient),
+                "count": got,
+                "cause": "draw_two",
+                "from": seat,
+            }
+        )
+        return recipient, None
+    if card.kind == WILD_DRAW_FOUR:
+        recipient = _next_unfinished(state, seat)
+        got = draw_cards(state, recipient, 4)
+        events.append(
+            {
+                **_base_event(state, "penalty_draw", recipient),
+                "count": got,
+                "cause": "wild_draw_four",
+                "from": seat,
+            }
+        )
+        return recipient, None
+    if card.kind == SKIP:
+        skip_target = _next_unfinished(state, seat)
+        events.append({**_base_event(state, "skip", seat), "skipped": skip_target})
+        return None, skip_target
+    if card.kind == REVERSE:
+        state.direction *= -1
+        events.append({**_base_event(state, "reverse", seat), "direction": state.direction})
+    return None, None
+
+
+def _advance_after_play(
+    state: GameState, card: Card, seat: int, recipient: int | None, skip_target: int | None
+) -> None:
+    if card.kind in (DRAW_TWO, WILD_DRAW_FOUR) and recipient is not None:
+        # recipient loses turn; skip them (they may have just finished? no,
+        # recipients gain cards so cannot have finished this turn)
+        state.current_seat = _next_unfinished(state, recipient)
+    elif card.kind == SKIP:
+        if skip_target is None:
+            msg = "skip target missing after validation"
+            raise AssertionError(msg)
+        state.current_seat = _next_unfinished(state, skip_target)
+    else:
+        state.current_seat = _next_unfinished(state, seat)
+
+
+def _step_play(state: GameState, action: EngineAction) -> Transition:
+    events: list[JsonDict] = []
+    seat = state.current_seat
+    card = _find_card(state.hands[seat], action.card_uid) if action.card_uid is not None else None
+    if card is None:
+        msg = "validated play card missing from hand"
+        raise AssertionError(msg)
+    # remove + discard
+    state.hands[seat] = [c for c in state.hands[seat] if c.uid != card.uid]
+    state.discard_pile.append(card)
+    new_color = action.color if card.kind in (WILD, WILD_DRAW_FOUR) else card.color
+    state.active_color = new_color
+    play_ev: JsonDict = {
+        **_base_event(state, "play", seat),
+        "card": card.to_public_dict(),
+        "active_color": new_color,
+    }
+    if state.phase == AFTER_DRAW:
+        play_ev["from_draw"] = True
+    events.append(play_ev)
+    if state.phase == AFTER_DRAW:
+        state.phase = TURN
+        state.drawn_card_uid = None
+
+    # resolve card effects + penalties before finish recording
+    recipient, skip_target = _resolve_card_effects(state, card, seat, events)
+    _finish_if_empty(state, seat, events)
+    state.turn_count += 1
+    if _maybe_end_game(state, events):
+        _push_history_bulk(state, events)
+        return Transition(events=events, outcome=state.outcome)
+    if _check_turn_limit(state, events):
+        _push_history_bulk(state, events)
+        return Transition(events=events, outcome=state.outcome)
+    _advance_after_play(state, card, seat, recipient, skip_target)
+    _push_history_bulk(state, events)
+    return Transition(events=events, outcome=state.outcome)
+
+
+def _step_keep(state: GameState) -> Transition:
+    events: list[JsonDict] = []
+    seat = state.current_seat
+    events.append({**_base_event(state, "keep", seat)})
+    state.phase = TURN
+    state.drawn_card_uid = None
+    state.turn_count += 1
+    if not _check_turn_limit(state, events):
+        state.current_seat = _next_unfinished(state, seat)
+    _push_history_bulk(state, events)
+    return Transition(events=events, outcome=state.outcome)
 
 
 def step(state: GameState, action: EngineAction) -> Transition:
@@ -600,136 +842,40 @@ def step(state: GameState, action: EngineAction) -> Transition:
     err = _validate(state, action)
     if err is not None:
         return Transition(events=[], outcome=state.outcome, error=err)
-
-    events: list[dict] = []
-
-    # --- initial colour choice ---
     if state.phase == CHOOSE_INITIAL_COLOR and action.type == "choose_color":
-        assert action.color in COLORS
-        state.active_color = action.color
-        state.phase = TURN
-        events.append({**_base_event(state, "initial_color_choice", state.current_seat),
-                       "color": action.color})
-        _push_history_bulk(state, events)
-        return Transition(events=events, outcome=None)
-
-    # --- TURN draw ---
+        return _step_choose_color(state, action)
     if state.phase == TURN and action.type == "draw":
-        seat = state.current_seat
-        got = draw_cards(state, seat, 1)
-        if got == 0:
-            events.append({**_base_event(state, "draw", seat), "drawn": 0})
-            state.turn_count += 1
-            if not _check_turn_limit(state, events):
-                state.current_seat = _next_unfinished(state, seat)
-            _push_history_bulk(state, events)
-            return Transition(events=events, outcome=state.outcome)
-        drawn_card = state.hands[seat][-1]
-        events.append({**_base_event(state, "draw", seat), "drawn": 1})
-        top = state.discard_pile[-1]
-        if is_card_playable(drawn_card, top, state.active_color, state.hands[seat]):
-            state.phase = AFTER_DRAW
-            state.drawn_card_uid = drawn_card.uid
-            # turn not yet completed; no advancement
-        else:
-            events.append({**_base_event(state, "keep_auto", seat)})
-            state.turn_count += 1
-            if not _check_turn_limit(state, events):
-                state.current_seat = _next_unfinished(state, seat)
-        _push_history_bulk(state, events)
-        return Transition(events=events, outcome=state.outcome)
-
-    # --- plays (TURN play or AFTER_DRAW play-drawn) ---
+        return _step_draw(state)
     if action.type == "play":
-        seat = state.current_seat
-        card = _find_card(state.hands[seat], action.card_uid)
-        assert card is not None  # validated
-        # remove + discard
-        state.hands[seat] = [c for c in state.hands[seat] if c.uid != card.uid]
-        state.discard_pile.append(card)
-        new_color = action.color if card.kind in (WILD, WILD_DRAW_FOUR) else card.color
-        state.active_color = new_color
-        play_ev: dict = {**_base_event(state, "play", seat),
-                         "card": card.to_public_dict(), "active_color": new_color}
-        if state.phase == AFTER_DRAW:
-            play_ev["from_draw"] = True
-        events.append(play_ev)
-        if state.phase == AFTER_DRAW:
-            state.phase = TURN
-            state.drawn_card_uid = None
-
-        # resolve card effects + penalties before finish recording
-        recipient: int | None = None
-        skip_target: int | None = None
-        if card.kind == DRAW_TWO:
-            recipient = _next_unfinished(state, seat)
-            got = draw_cards(state, recipient, 2)
-            events.append({**_base_event(state, "penalty_draw", recipient),
-                           "count": got, "cause": "draw_two", "from": seat})
-        elif card.kind == WILD_DRAW_FOUR:
-            recipient = _next_unfinished(state, seat)
-            got = draw_cards(state, recipient, 4)
-            events.append({**_base_event(state, "penalty_draw", recipient),
-                           "count": got, "cause": "wild_draw_four", "from": seat})
-        elif card.kind == SKIP:
-            skip_target = _next_unfinished(state, seat)
-            events.append({**_base_event(state, "skip", seat), "skipped": skip_target})
-        elif card.kind == REVERSE:
-            state.direction *= -1
-            events.append({**_base_event(state, "reverse", seat),
-                           "direction": state.direction})
-
-        _finish_if_empty(state, seat, events)
-        state.turn_count += 1
-        if _maybe_end_game(state, events):
-            _push_history_bulk(state, events)
-            return Transition(events=events, outcome=state.outcome)
-        if _check_turn_limit(state, events):
-            _push_history_bulk(state, events)
-            return Transition(events=events, outcome=state.outcome)
-
-        # advancement
-        if card.kind in (DRAW_TWO, WILD_DRAW_FOUR) and recipient is not None:
-            # recipient loses turn; skip them (they may have just finished? no,
-            # recipients gain cards so cannot have finished this turn)
-            state.current_seat = _next_unfinished(state, recipient)
-        elif card.kind == SKIP:
-            assert skip_target is not None
-            state.current_seat = _next_unfinished(state, skip_target)
-        elif card.kind == REVERSE:
-            state.current_seat = _next_unfinished(state, seat)
-        else:
-            state.current_seat = _next_unfinished(state, seat)
-        _push_history_bulk(state, events)
-        return Transition(events=events, outcome=state.outcome)
-
-    # --- AFTER_DRAW keep ---
+        return _step_play(state, action)
     if state.phase == AFTER_DRAW and action.type == "keep":
-        seat = state.current_seat
-        events.append({**_base_event(state, "keep", seat)})
-        state.phase = TURN
-        state.drawn_card_uid = None
-        state.turn_count += 1
-        if not _check_turn_limit(state, events):
-            state.current_seat = _next_unfinished(state, seat)
-        _push_history_bulk(state, events)
-        return Transition(events=events, outcome=state.outcome)
-
+        return _step_keep(state)
     return Transition(events=[], outcome=state.outcome, error="unhandled action")
 
 
-def _push_history_bulk(state: GameState, events: list[dict]) -> None:
+def _push_history_bulk(state: GameState, events: list[JsonDict]) -> None:
     # refresh hand_sizes snapshots to post-step values for broadcast accuracy
     sizes = _hand_sizes(state)
     for e in events:
         e["hand_sizes"] = list(sizes)
-        if e["type"] in ("play", "draw", "keep", "keep_auto", "penalty_draw",
-                         "skip", "reverse", "finish", "finish_auto", "game_end",
-                         "initial_color_choice"):
+        if e["type"] in (
+            "play",
+            "draw",
+            "keep",
+            "keep_auto",
+            "penalty_draw",
+            "skip",
+            "reverse",
+            "finish",
+            "finish_auto",
+            "game_end",
+            "initial_color_choice",
+        ):
             e.setdefault("draw_pile_size", len(state.draw_pile))
             e.setdefault("discard_pile_size", len(state.discard_pile))
         state.history.append(e)
 
 
 def total_cards(state: GameState) -> int:
-    return (sum(len(h) for h in state.hands) + len(state.draw_pile) + len(state.discard_pile))
+    """Return the total number of cards across hands and both piles."""
+    return sum(len(h) for h in state.hands) + len(state.draw_pile) + len(state.discard_pile)

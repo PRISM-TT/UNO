@@ -9,21 +9,27 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-def save_replay(artifact_dir: Path, game_id: str, payload: dict) -> Path:
+def save_replay(artifact_dir: Path, game_id: str, payload: dict[str, object]) -> Path:
+    """Write one replay payload as compact JSON and return its path."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
     p = artifact_dir / f"{game_id}.json"
     p.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True))
     return p
 
 
-def load_replay(artifact_dir: Path, game_id: str) -> dict:
-    return json.loads((artifact_dir / f"{game_id}.json").read_text())
+def load_replay(artifact_dir: Path, game_id: str) -> dict[str, object]:
+    """Load one replay payload from the artifact directory."""
+    data = json.loads((artifact_dir / f"{game_id}.json").read_text())
+    return cast("dict[str, object]", data)
 
 
-def participant_view(replay: dict, seat: int) -> dict:
+def participant_view(replay: dict[str, object], seat: int) -> dict[str, object]:
     """Return only fields a participant is entitled to receive.
 
     In particular, evaluation seeds and the team ids assigned to the other
@@ -34,33 +40,50 @@ def participant_view(replay: dict, seat: int) -> dict:
     source = copy.deepcopy(replay)
     allowed = {"game_id", "outcome", "turns", "history", "actions", "seat", "note"}
     view = {key: source[key] for key in allowed if key in source}
-    if "manifest" in source and isinstance(source["manifest"], dict):
-        # The evaluation id is useful for support, but seed/seats/block ids
-        # are private until appeals complete.
-        manifest = source["manifest"]
-        if "eval_id" in manifest:
-            view["manifest"] = {"eval_id": manifest["eval_id"]}
-    if isinstance(view.get("actions"), list):
+    manifest = source.get("manifest")
+    # The evaluation id is useful for support, but seed/seats/block ids are
+    # private until appeals complete.
+    if isinstance(manifest, dict) and "eval_id" in manifest:
+        view["manifest"] = {"eval_id": manifest["eval_id"]}
+    actions = view.get("actions")
+    if isinstance(actions, list):
         view["actions"] = [
-            {key: value for key, value in entry.items()
-             if key in {"seat", "type", "action_id", "color"}}
-            for entry in view["actions"] if isinstance(entry, dict)
+            {
+                key: value
+                for key, value in entry.items()
+                if key in {"seat", "type", "action_id", "color"}
+            }
+            for entry in actions
+            if isinstance(entry, dict)
         ]
-    if isinstance(view.get("history"), list):
-        view["history"] = [_redact_public_event(entry) for entry in view["history"]]
+    history = view.get("history")
+    if isinstance(history, list):
+        view["history"] = [_redact_public_event(entry) for entry in history]
     view["seat"] = seat
     view["note"] = "participant view: public history only, no hidden hands/uids"
     return view
 
 
-def organizer_view(replay: dict) -> dict:
+def organizer_view(replay: dict[str, object]) -> dict[str, object]:
+    """Return the full organizer replay unchanged."""
     return replay
 
 
-def _redact_public_event(value):
+def _redact_public_event(value: object) -> object:
     """Remove hidden-state keys if a future engine event adds one."""
-    forbidden = {"uid", "card_uid", "seed", "rng", "draw_pile", "hands",
-                 "hand", "agent_state", "checkpoint", "team_ids", "seats"}
+    forbidden = {
+        "uid",
+        "card_uid",
+        "seed",
+        "rng",
+        "draw_pile",
+        "hands",
+        "hand",
+        "agent_state",
+        "checkpoint",
+        "team_ids",
+        "seats",
+    }
     if isinstance(value, dict):
         return {k: _redact_public_event(v) for k, v in value.items() if k not in forbidden}
     if isinstance(value, list):

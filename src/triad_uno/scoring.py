@@ -9,14 +9,16 @@ draw points. Uncertainty is clustered over 4-game seat-rotation blocks
 from __future__ import annotations
 
 import math
+from collections import defaultdict
+from typing import cast
 
 POINTS = {0: 5.0, 1: 3.0, 2: 2.0, 3: 1.0}
 DRAW_POINTS = 2.75
 
 
-def points_for_game(outcome: dict, seats: list[str]) -> dict[str, float]:
-    """outcome: placements/is_draw/unfinished (as stored). seats: 4 team ids."""
-    placements = outcome.get("placements", [])
+def points_for_game(outcome: dict[str, object], seats: list[str]) -> dict[str, float]:
+    """Return per-team points for one game outcome and its four seats."""
+    placements = cast("list[int]", outcome.get("placements", []))
     is_draw = outcome.get("is_draw", False)
     pts: dict[str, float] = {}
     if not is_draw:
@@ -27,35 +29,49 @@ def points_for_game(outcome: dict, seats: list[str]) -> dict[str, float]:
     # record seats that emptied their hands before the limit.  Ranking those
     # finishers would create the secondary hand-size objective explicitly
     # excluded by the event rules.
-    return {t: DRAW_POINTS for t in seats}
+    return dict.fromkeys(seats, DRAW_POINTS)
 
 
-def standings(results: list[dict]) -> list[dict]:
-    """results: [{game_id, block_id, seats, outcome}] → ranked table.
+def _rank_key(row: dict[str, object]) -> tuple[float, str]:
+    return (-cast("float", row["score"]), cast("str", row["team"]))
+
+
+def standings(results: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the ranked standings table for a list of game results.
 
     Shared placement for exact score ties (same rank, e.g. 1,1,3).
     """
-    from collections import defaultdict
     total: dict[str, float] = defaultdict(float)
     games: dict[str, int] = defaultdict(int)
     per_block: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for r in results:
-        pts = points_for_game(r["outcome"], r["seats"])
+        pts = points_for_game(
+            cast("dict[str, object]", r["outcome"]), cast("list[str]", r["seats"])
+        )
         for t, p in pts.items():
             total[t] += p
             games[t] += 1
-            per_block[r.get("block_id", r["game_id"])][t] += p
-    rows = []
+            key = cast("str", r.get("block_id", r["game_id"]))
+            per_block[key][t] += p
+    rows: list[dict[str, object]] = []
     for t, tot in total.items():
         mean = tot / games[t]
         # Block-clustered SE of the mean: blocks are the independent-ish unit.
         bvals = [per_block[b].get(t, 0.0) / 4.0 for b in per_block if t in per_block[b]]
         se = _clustered_se(bvals) if len(bvals) > 1 else 0.0
-        rows.append({"team": t, "score": mean, "games": games[t],
-                     "total": tot, "se": se, "blocks": len(bvals)})
-    rows.sort(key=lambda r: (-r["score"], r["team"]))
+        rows.append(
+            {
+                "team": t,
+                "score": mean,
+                "games": games[t],
+                "total": tot,
+                "se": se,
+                "blocks": len(bvals),
+            }
+        )
+    rows.sort(key=_rank_key)
     rank = 0
-    prev = None
+    prev: object | None = None
     for i, r in enumerate(rows):
         if prev is None or r["score"] != prev:
             rank = i + 1

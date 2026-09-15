@@ -85,7 +85,7 @@ CPU saturation, startup time, timeout rate, and cleanup before raising it.
 ## 8. Try it
 
 ```sh
-uv run triad-uno match --cmd "uv run python examples/python_heuristic/agent.py" --seats 0,1,2,3 --games 1
+uv run triad-uno match --cmd "uv run python /path/to/agent.py" --seats 0,1,2,3 --games 1
 uv run triad-uno gpu-report
 uv run pytest tests/test_match_worker.py -q
 ```

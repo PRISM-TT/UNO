@@ -15,13 +15,11 @@ the local game loop (mixed subprocess + in-process seats).
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from . import engine
 from .agent_session import (
-    BaselineAgent,
-    CwdType,
-    EnvType,
+    DriveContext,
     GameStats,
     ProcSession,
     baseline_action,
@@ -32,7 +30,25 @@ from .agent_session import (
 )
 from .engine import EngineAction, GameConfig, GameState
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from .agent_session import BaselineAgent, CwdType, EnvType
+
 __all__ = ["ProcAgent", "run_protocol_game"]
+
+
+class _RunOptions(TypedDict, total=False):
+    """Optional keyword knobs for :func:`run_protocol_game`."""
+
+    timeout: float
+    init_timeout: float
+    game_id: str | None
+    chaos_kill: dict[int, list[int]] | None
+    cwd: CwdType
+    env: EnvType
+    agent_cwds: dict[int, CwdType] | None
+    agent_envs: dict[int, EnvType] | None
 
 
 class ProcAgent(ProcSession):
@@ -55,19 +71,12 @@ def _baseline_action_id(state: GameState, seat: int, agent: BaselineAgent) -> En
     return baseline_action(state, seat, agent)
 
 
-def run_protocol_game(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+def run_protocol_game(
     seed: int,
     agent_cmds: dict[int, list[str]],
-    baselines: dict[int, BaselineAgent] | list[BaselineAgent | None],
+    baselines: Mapping[int, BaselineAgent] | list[BaselineAgent | None],
     config: GameConfig | None = None,
-    timeout: float = 5.0,
-    init_timeout: float = 20.0,
-    game_id: str | None = None,
-    chaos_kill: dict[int, list[int]] | None = None,
-    cwd: CwdType = None,
-    env: EnvType = None,
-    agent_cwds: dict[int, CwdType] | None = None,
-    agent_envs: dict[int, EnvType] | None = None,
+    **options: Unpack[_RunOptions],
 ) -> tuple[GameState, dict[str, Any]]:
     """Run one game mixing subprocess protocol agents and in-process baselines.
 
@@ -79,13 +88,21 @@ def run_protocol_game(  # pylint: disable=too-many-arguments,too-many-positional
     seat, so submissions that load relative configuration or weights run
     from their own directory even when the harness runs elsewhere.
     """
+    timeout = options.get("timeout", 5.0)
+    init_timeout = options.get("init_timeout", 20.0)
+    game_id = options.get("game_id")
+    chaos_kill = options.get("chaos_kill")
+    cwd = options.get("cwd")
+    env = options.get("env")
+    agent_cwds = options.get("agent_cwds")
+    agent_envs = options.get("agent_envs")
     config = config or GameConfig()
     game_id = game_id or f"g{seed}"
-    baseline_map: dict[int, BaselineAgent]
-    if isinstance(baselines, dict):
-        baseline_map = baselines
-    else:
+    baseline_map: Mapping[int, BaselineAgent]
+    if isinstance(baselines, list):
         baseline_map = {i: a for i, a in enumerate(baselines) if a is not None}
+    else:
+        baseline_map = baselines
     state = engine.new_game(config, seed)
     procs: dict[int, ProcSession] = {}
     stats = GameStats()
@@ -111,18 +128,19 @@ def run_protocol_game(  # pylint: disable=too-many-arguments,too-many-positional
 
     run_initial_handshakes(set(agent_cmds), ensure_spawn, stats)
 
-    drive_game(
-        state,
-        game_id,
-        set(agent_cmds),
-        procs,
-        stats,
-        timeout,
-        ensure_spawn,
-        baseline_fn,
-        chaos,
+    drive_ctx = DriveContext(
+        game_id=game_id,
+        protocol_seats=set(agent_cmds),
+        sessions=procs,
+        stats=stats,
+        decision_timeout=timeout,
+        ensure_spawn=ensure_spawn,
+        baseline_fn=baseline_fn,
+        chaos_kill=chaos,
+        step_guard=100_000,
         guard_message="protocol runner step guard tripped",
     )
+    drive_game(state, drive_ctx)
 
     outcome = build_outcome(state)
     for seat, proc in procs.items():
