@@ -43,8 +43,8 @@ def generate_schedule(
     teams = sorted(team_ids)
     n = len(teams)
     total_appearances = n * appearances_per_team
-    if total_appearances % PLAYERS_PER_GAME != 0:
-        msg = "total appearances must split into 4-player games"
+    if total_appearances % APPEARANCES_PER_BLOCK != 0:
+        msg = "total appearances must split into complete rotation blocks"
         raise ValueError(msg)
     n_blocks = total_appearances // APPEARANCES_PER_BLOCK
     # Pair-exposure accounting: prefer least-exposed legal groups (greedy).

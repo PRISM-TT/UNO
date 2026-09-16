@@ -9,7 +9,9 @@ only entitled information.
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from . import replay as replay_mod
@@ -18,11 +20,11 @@ from .baselines import HeuristicAgent, RandomAgent
 from .engine import GameConfig
 from .match_worker import MatchWorker, SeatSpec
 from .resources import MatchResources
+from .submissions import _local_command, _materialize, safe_extract
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Mapping
-    from pathlib import Path
 
     from .agent_session import BaselineAgent
 
@@ -70,17 +72,29 @@ def claim_practice(
     conn: sqlite3.Connection, worker_id: str, lease_s: float = 600.0
 ) -> dict[str, Any] | None:
     """Lease the oldest queued practice job for one worker."""
-    row = conn.execute(
-        "SELECT * FROM practice_jobs WHERE state='queued' ORDER BY created_at LIMIT 1"
-    ).fetchone()
-    if row is None:
-        return None
-    conn.execute(
-        "UPDATE practice_jobs SET state='running', worker_id=?, lease_expires=? "
-        "WHERE id=? AND state='queued'",
-        (worker_id, store.now() + lease_s, row["id"]),
-    )
-    return dict(conn.execute("SELECT * FROM practice_jobs WHERE id=?", (row["id"],)).fetchone())
+    now = store.now()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT * FROM practice_jobs WHERE state='queued' ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        if row is None:
+            conn.execute("COMMIT")
+            return None
+        cur = conn.execute(
+            "UPDATE practice_jobs SET state='running', worker_id=?, lease_expires=? "
+            "WHERE id=? AND state='queued'",
+            (worker_id, now + lease_s, row["id"]),
+        )
+        if cur.rowcount != 1:
+            conn.execute("COMMIT")
+            return None
+        claimed = conn.execute("SELECT * FROM practice_jobs WHERE id=?", (row["id"],)).fetchone()
+        conn.execute("COMMIT")
+        return dict(claimed) if claimed is not None else None
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def _resolve_cmd(conn: sqlite3.Connection, team_id: str) -> list[str] | None:
@@ -96,6 +110,55 @@ def _resolve_cmd(conn: sqlite3.Connection, team_id: str) -> list[str] | None:
     return cast("list[str] | None", entrypoint)
 
 
+def _resolve_spec(
+    conn: sqlite3.Connection, team_id: str, local_contexts: list[Path]
+) -> SeatSpec | None:
+    """Resolve the latest valid submission using its validated runtime setup."""
+    row = conn.execute(
+        "SELECT manifest, archive_path, digest, report FROM submission_versions "
+        "WHERE team_id=? AND state='VALID' ORDER BY version_no DESC LIMIT 1",
+        (team_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    manifest = json.loads(row["manifest"])
+    entrypoint = manifest.get("entrypoint")
+    if not isinstance(entrypoint, list) or not entrypoint:
+        return None
+    report = json.loads(row["report"] or "{}")
+    stages = report.get("stages", {})
+    build = stages.get("build", {}) if isinstance(stages, dict) else {}
+    if build.get("mode") == "docker":
+        image = build.get("image") or row["digest"]
+        if not image:
+            return None
+        return SeatSpec(
+            seat=0,
+            backend="docker",
+            image=str(image),
+            entrypoint=list(entrypoint),
+            gpu=manifest.get("execution") == "gpu",
+        )
+
+    archive = row["archive_path"]
+    if not archive:
+        return None
+    archive_path = Path(archive)
+    files, err = safe_extract(archive_path.read_bytes(), archive_path.name)
+    if err is not None or files is None:
+        raise ValueError(err or "unable to extract submission")
+    context = _materialize(files, archive_path.parent)
+    local_contexts.append(context)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PYTHONPATH": str(Path(__file__).parents[1]),
+        "HOME": str(context / ".home"),
+    }
+    (context / ".home").mkdir(exist_ok=True)
+    command = _local_command(list(entrypoint), context)
+    return SeatSpec(seat=0, backend="subprocess", cmd=command, cwd=str(context), env=env)
+
+
 def run_practice_job(
     conn: sqlite3.Connection, job: dict[str, Any], artifact_dir: Path
 ) -> dict[str, Any]:
@@ -103,14 +166,31 @@ def run_practice_job(
     cfg = json.loads(job["config"])
     games = int(cfg.get("games", 20))
     kind = cfg.get("baselines", "heuristic")
-    cmd = _resolve_cmd(conn, job["team_id"])
-    if cmd is None:
-        result = {"ok": False, "error": "no VALID version to practice"}
-        conn.execute(
-            "UPDATE practice_jobs SET state='failed', result=? WHERE id=?",
-            (store.dumps(result), job["id"]),
-        )
-        return result
+    local_contexts: list[Path] = []
+    try:
+        spec = _resolve_spec(conn, job["team_id"], local_contexts)
+        if spec is None:
+            result = {"ok": False, "error": "no VALID version to practice"}
+            conn.execute(
+                "UPDATE practice_jobs SET state='failed', result=? WHERE id=?",
+                (store.dumps(result), job["id"]),
+            )
+            return result
+        return _run_practice_games(conn, job, artifact_dir, spec, (games, kind))
+    finally:
+        for context in local_contexts:
+            shutil.rmtree(context, ignore_errors=True)
+
+
+def _run_practice_games(
+    conn: sqlite3.Connection,
+    job: dict[str, Any],
+    artifact_dir: Path,
+    spec: SeatSpec,
+    practice_config: tuple[int, str],
+) -> dict[str, Any]:
+    """Run practice games after the validated seat runtime is resolved."""
+    games, kind = practice_config
     wins = draws = fallbacks = faults = 0
     lat_all: list[float] = []
     placements_count = [0, 0, 0, 0]
@@ -118,7 +198,18 @@ def run_practice_job(
     for i in range(games):
         seed = PRACTICE_SEED_BASE + (abs(hash(job["id"])) % 100_000) + i
         seat = i % 4
-        specs = {seat: SeatSpec(seat=seat, backend="subprocess", cmd=cmd)}
+        specs = {
+            seat: SeatSpec(
+                seat=seat,
+                backend=spec.backend,
+                cmd=list(spec.cmd) if spec.cmd is not None else None,
+                image=spec.image,
+                entrypoint=list(spec.entrypoint),
+                gpu=spec.gpu,
+                cwd=spec.cwd,
+                env=spec.env,
+            )
+        }
         baselines: Mapping[int, BaselineAgent]
         if kind == "random":
             baselines = {s: RandomAgent(seed + s) for s in range(4) if s != seat}
@@ -140,22 +231,26 @@ def run_practice_job(
         fallbacks += res.fallbacks.get(seat, 0)
         faults += sum(1 for f in res.faults if f["seat"] == seat)
         lat_all.extend(res.latencies.get(seat, []))
+        replay = replay_mod.participant_view(
+            {
+                "game_id": f"{job['id']}-g{i}",
+                "team_id": job["team_id"],
+                "seed": seed,
+                "seat": seat,
+                "outcome": outcome,
+                "turns": res.turns,
+                "history": None,
+                "actions": [],
+            },
+            seat,
+        )
+        # Private storage metadata used by the replay endpoint for practice
+        # authorization; participant_view omits it from API responses.
+        replay["_owner_team_id"] = job["team_id"]
         replay_mod.save_replay(
             artifact_dir,
             f"{job['id']}-g{i}",
-            replay_mod.participant_view(
-                {
-                    "game_id": f"{job['id']}-g{i}",
-                    "team_id": job["team_id"],
-                    "seed": seed,
-                    "seat": seat,
-                    "outcome": outcome,
-                    "turns": res.turns,
-                    "history": None,
-                    "actions": [],
-                },
-                seat,
-            ),
+            replay,
         )
     lat_all.sort()
 

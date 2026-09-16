@@ -257,7 +257,7 @@ def set_state(conn: sqlite3.Connection, version_id: int, state: str, report: Jso
 
 def _materialize(files: dict[str, bytes], parent: Path) -> Path:
     """Materialize already-validated archive members into a private context."""
-    root = Path(tempfile.mkdtemp(prefix="validation-", dir=str(parent)))
+    root = Path(tempfile.mkdtemp(prefix="validation-", dir=str(parent))).resolve()
     for name, data in files.items():
         rel = name.lstrip("./")
         target = (root / rel).resolve()
@@ -281,7 +281,7 @@ def _local_command(entrypoint: list[str], context: Path) -> list[str]:
     for pos, arg in enumerate(command):
         if pos == 0 or arg.startswith(("-", "/")):
             continue
-        candidate = context / arg
+        candidate = (context / arg).resolve()
         if candidate.exists() and candidate.is_file():
             command[pos] = str(candidate)
             found = True

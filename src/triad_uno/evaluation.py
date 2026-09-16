@@ -158,15 +158,16 @@ def create_eval(
         "scoring": {"points": [5, 3, 2, 1], "draw": 2.75},
         "entries": entries,
     }
-    conn.execute(
-        "INSERT INTO eval_manifests(id,config,created_at) VALUES(?,?,?)",
-        (eval_id, store.dumps(manifest), store.now()),
-    )
     games = sched_mod.generate_schedule(
         sorted(schedule.team_ids),
         schedule.appearances_per_team,
         schedule.schedule_seed,
         eval_id=eval_id,
+    )
+    sched_mod.audit_schedule(games, sorted(schedule.team_ids), schedule.appearances_per_team)
+    conn.execute(
+        "INSERT INTO eval_manifests(id,config,created_at) VALUES(?,?,?)",
+        (eval_id, store.dumps(manifest), store.now()),
     )
     for g in games:
         conn.execute(
@@ -440,6 +441,7 @@ def execute_claimed(
     resources, run_max_turns = _resolve_run_settings(conn, eval_id, run.timeout, run.max_turns)
     seats: list[str] = json.loads(claim["seats"])
     local_contexts: list[Path] = []
+    accepted = False
     try:
         specs = _build_specs(conn, seats, eval_id, run.backend, local_contexts)
     except Exception as exc:
@@ -474,7 +476,11 @@ def execute_claimed(
             "fallbacks": res.fallbacks,
             "faults": res.faults,
         }
-        replay_mod.save_replay(artifact_dir, claim["game_id"], payload)
+        # Keep every attempt's artifact isolated until the lease and the
+        # authoritative-result insert have both succeeded. A stale attempt
+        # must never overwrite the public replay for the accepted attempt.
+        staged_dir = artifact_dir / "attempts" / claim["game_id"] / str(claim["attempt_no"])
+        staged_path = replay_mod.save_replay(staged_dir, "replay", payload)
         _raise_if_lease_lost(lease_lost)
         ok = complete_game(
             conn,
@@ -483,6 +489,20 @@ def execute_claimed(
             claim["attempt_no"],
             GameResult(res.outcome, seats, claim.get("worker_id")),
         )
+        accepted = ok
+        replay_error: str | None = None
+        if ok:
+            try:
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+                published_tmp = artifact_dir / (
+                    f".{claim['game_id']}.json.attempt-{claim['attempt_no']}.tmp"
+                )
+                shutil.copyfile(staged_path, published_tmp)
+                published_tmp.replace(artifact_dir / f"{claim['game_id']}.json")
+            except OSError as exc:
+                # The DB result is already authoritative. Do not turn a
+                # publication failure into a requeue that could run twice.
+                replay_error = f"replay publication failed: {exc}"
     except Exception as exc:
         fail_attempt(
             conn, claim["game_id"], claim["attempt_no"], f"{type(exc).__name__}: {exc}", infra=True
@@ -492,7 +512,10 @@ def execute_claimed(
         stop_renew.set()
         renewer.join(timeout=_RENEW_JOIN_TIMEOUT_S)
         _cleanup_contexts(local_contexts)
-    return {"ok": ok, "duplicate": not ok, "outcome": res.outcome}
+    result: dict[str, object] = {"ok": ok, "duplicate": not ok, "outcome": res.outcome}
+    if accepted and replay_error is not None:
+        result["replay_error"] = replay_error
+    return result
 
 
 def _resolve_run_settings(

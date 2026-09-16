@@ -511,21 +511,35 @@ class ProcSession:
         self._extra_cleanup()
 
     def _terminate_process(self, proc: subprocess.Popen[Any]) -> None:
-        """Stop a child, escalating to SIGKILL on the process group."""
-        try:
+        """Stop the child and always kill its process group before returning."""
+        with contextlib.suppress(OSError):
             proc.terminate()
+        self._wait_for_process(proc, report_timeout=False)
+        self._kill_process_group(proc)
+        self._wait_for_process(proc, report_timeout=True)
+
+    def _wait_for_process(self, proc: subprocess.Popen[Any], *, report_timeout: bool) -> None:
+        """Wait for a process and record only failures that cleanup cannot fix."""
+        try:
             proc.wait(timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
+        except subprocess.TimeoutExpired:
+            if report_timeout:
+                self._cleanup_error = self._cleanup_error or "process remained alive after kill"
+        except OSError:
+            self._cleanup_error = self._cleanup_error or "failed to terminate process"
+
+    def _kill_process_group(self, proc: subprocess.Popen[Any]) -> None:
+        """Kill the session group, falling back to the parent process if needed."""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return  # The whole group is already gone.
+        except OSError:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
                     proc.kill()
-                proc.wait(timeout=2)
-            except OSError:
-                self._cleanup_error = "failed to terminate process"
-            except subprocess.TimeoutExpired:
-                self._cleanup_error = "process remained alive after kill"
+            if proc.poll() is None:
+                self._cleanup_error = self._cleanup_error or "failed to terminate process"
 
     def _extra_cleanup(self) -> None:
         """Backend-specific cleanup hook (Docker container removal)."""

@@ -229,7 +229,7 @@ def api_replay(
             raise HTTPException(403, "not your game")
         my_seat = seats.index(team["id"]) if seat < 0 else seat
         return replay_mod.participant_view(payload, my_seat)
-    if payload.get("team_id") != team["id"]:
+    if payload.get("_owner_team_id") != team["id"]:
         raise HTTPException(403, "not your practice replay")
     return replay_mod.participant_view(payload, max(seat, 0))
 

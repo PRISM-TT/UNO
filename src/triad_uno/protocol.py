@@ -128,7 +128,7 @@ def is_checkpoint_ok(value: object) -> bool:
         return True
     try:
         return checkpoint_size(value) <= MAX_CHECKPOINT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
 
 
@@ -220,7 +220,7 @@ def parse_line(line: str | bytes) -> tuple[JsonDict | None, str | None]:
         return None, _bad("empty response")
     try:
         parsed = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None, _bad("response is not valid json")
     return cast("JsonDict", parsed), None
 
