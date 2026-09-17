@@ -76,6 +76,11 @@ class GameState:
     direction: int  # +1 clockwise, -1 counter-clockwise
     active_color: str | None
     phase: str
+    # A positive value means the current seat is answering an unresolved
+    # Draw Two / Wild Draw Four chain.  The seat may add a permitted
+    # multiplier or accept the whole penalty with a ``draw`` action.
+    pending_penalty: int = 0
+    pending_source: int | None = None
     drawn_card_uid: int | None = None
     turn_count: int = 0
     finished_order: list[int] = field(default_factory=list)
@@ -89,7 +94,8 @@ class GameState:
 class EngineAction:
     """One engine-level action (uid-based, deterministic, replay-safe).
 
-    Types are play, draw, keep, and choose_color.
+    Types are play, draw, keep, and choose_color. In ``TURN``, ``draw`` is
+    either the restricted one-card draw or acceptance of a pending penalty.
     """
 
     type: str
@@ -156,10 +162,39 @@ def is_card_playable(
     return card.kind in COLOURED_ACTIONS and top.kind == card.kind
 
 
+def is_card_stackable(card: Card, top: Card, pending_penalty: int) -> bool:
+    """Return whether ``card`` may continue an unresolved penalty chain.
+
+    Draw Two can answer only Draw Two.  Wild Draw Four can answer either
+    multiplier.  Stacking is an explicit exception to the normal Wild Draw
+    Four colour restriction: the card is already being played as a penalty
+    response, not as a fresh ordinary Wild Draw Four.
+    """
+    if pending_penalty <= 0:
+        return False
+    if card.kind == DRAW_TWO:
+        return top.kind == DRAW_TWO
+    if card.kind == WILD_DRAW_FOUR:
+        return top.kind in (DRAW_TWO, WILD_DRAW_FOUR)
+    return False
+
+
 def _playable_cards(state: GameState, seat: int) -> list[Card]:
     hand = state.hands[seat]
     top = state.discard_pile[-1]
     return [c for c in hand if is_card_playable(c, top, state.active_color, hand)]
+
+
+def _stackable_cards(state: GameState, seat: int) -> list[Card]:
+    """Return this seat's cards that may continue the pending penalty."""
+    if state.pending_penalty <= 0:
+        return []
+    top = state.discard_pile[-1]
+    return [
+        c
+        for c in state.hands[seat]
+        if is_card_stackable(c, top, state.pending_penalty)
+    ]
 
 
 def _next_unfinished(state: GameState, seat: int, direction: int | None = None) -> int:
@@ -412,6 +447,7 @@ def state_snapshot_key(state: GameState) -> JsonDict:
         "dir": state.direction,
         "color": state.active_color,
         "phase": state.phase,
+        "pending_penalty": state.pending_penalty,
         "turns": state.turn_count,
         "finished": list(state.finished_order),
     }
@@ -426,6 +462,14 @@ def _turn_actions(state: GameState) -> list[EngineAction]:
     seat = state.current_seat
     if seat in state.finished_set:  # defensive; advancement should skip
         return []
+    if state.pending_penalty > 0:
+        stackable = _stackable_cards(state, seat)
+        if stackable:
+            # Accepting a penalty remains legal even when a stack is
+            # available; the first action stays the deterministic play
+            # fallback and ``draw`` is the opt-out.
+            return [*expand_play_actions(stackable, state.hands[seat]), EngineAction(type="draw")]
+        return [EngineAction(type="draw")]
     playable = _playable_cards(state, seat)
     if playable:
         return expand_play_actions(playable, state.hands[seat])
@@ -583,8 +627,27 @@ def _validate_turn_play(state: GameState, action: EngineAction, seat: int) -> st
     return _validate_wild_color(card, action)
 
 
+def _validate_stack_play(state: GameState, action: EngineAction, seat: int) -> str | None:
+    """Validate a play made while answering an unresolved penalty."""
+    if action.card_uid is None:
+        return "play requires card_uid"
+    card = _find_card(state.hands[seat], action.card_uid)
+    if card is None:
+        return "card not in hand"
+    top = state.discard_pile[-1]
+    if not is_card_stackable(card, top, state.pending_penalty):
+        return "card cannot be stacked on the pending penalty"
+    return _validate_wild_color(card, action)
+
+
 def _validate_turn(state: GameState, action: EngineAction) -> str | None:
     seat = state.current_seat
+    if state.pending_penalty > 0:
+        if action.type == "draw":
+            return None if action.card_uid is None else "penalty draw must not set card_uid"
+        if action.type != "play":
+            return "must stack a multiplier or draw the pending penalty"
+        return _validate_stack_play(state, action, seat)
     playable = _playable_cards(state, seat)
     if not playable:
         if action.type != "draw" or action.card_uid is not None:
@@ -706,6 +769,8 @@ def _step_choose_color(state: GameState, action: EngineAction) -> Transition:
 
 
 def _step_draw(state: GameState) -> Transition:
+    if state.pending_penalty > 0:
+        return _step_penalty_draw(state)
     events: list[JsonDict] = []
     seat = state.current_seat
     got = draw_cards(state, seat, 1)
@@ -732,32 +797,66 @@ def _step_draw(state: GameState) -> Transition:
     return Transition(events=events, outcome=state.outcome)
 
 
+def _step_penalty_draw(state: GameState) -> Transition:
+    """Resolve the current accumulated penalty and skip that seat's turn."""
+    events: list[JsonDict] = []
+    seat = state.current_seat
+    penalty = state.pending_penalty
+    source = state.pending_source
+    top_kind = state.discard_pile[-1].kind
+    got = draw_cards(state, seat, penalty)
+    events.append(
+        {
+            **_base_event(state, "penalty_draw", seat),
+            "count": got,
+            "penalty": penalty,
+            "cause": top_kind,
+            "from": source,
+        }
+    )
+    state.pending_penalty = 0
+    state.pending_source = None
+    state.turn_count += 1
+    if not _check_turn_limit(state, events):
+        state.current_seat = _next_unfinished(state, seat)
+    _push_history_bulk(state, events)
+    return Transition(events=events, outcome=state.outcome)
+
+
 def _resolve_card_effects(
     state: GameState, card: Card, seat: int, events: list[JsonDict]
 ) -> tuple[int | None, int | None]:
-    if card.kind == DRAW_TWO:
-        recipient = _next_unfinished(state, seat)
-        got = draw_cards(state, recipient, 2)
+    def queue_or_resolve(penalty: int, recipient: int) -> None:
+        """Offer a final-card stack when possible, otherwise draw now."""
+        state.pending_penalty = penalty
+        state.pending_source = seat
+        # A finishing attack keeps the historical penalty-before-finish
+        # ordering when the recipient has no possible response. If a stack is
+        # available, leave the chain open so the recipient can use it.
+        if state.hands[seat] or _stackable_cards(state, recipient):
+            return
+        got = draw_cards(state, recipient, penalty)
         events.append(
             {
                 **_base_event(state, "penalty_draw", recipient),
                 "count": got,
-                "cause": "draw_two",
+                "penalty": penalty,
+                "cause": card.kind,
                 "from": seat,
             }
         )
+        state.pending_penalty = 0
+        state.pending_source = None
+
+    if card.kind == DRAW_TWO:
+        recipient = _next_unfinished(state, seat)
+        penalty = state.pending_penalty + 2
+        queue_or_resolve(penalty, recipient)
         return recipient, None
     if card.kind == WILD_DRAW_FOUR:
         recipient = _next_unfinished(state, seat)
-        got = draw_cards(state, recipient, 4)
-        events.append(
-            {
-                **_base_event(state, "penalty_draw", recipient),
-                "count": got,
-                "cause": "wild_draw_four",
-                "from": seat,
-            }
-        )
+        penalty = state.pending_penalty + 4
+        queue_or_resolve(penalty, recipient)
         return recipient, None
     if card.kind == SKIP:
         skip_target = _next_unfinished(state, seat)
@@ -773,9 +872,14 @@ def _advance_after_play(
     state: GameState, card: Card, seat: int, recipient: int | None, skip_target: int | None
 ) -> None:
     if card.kind in (DRAW_TWO, WILD_DRAW_FOUR) and recipient is not None:
-        # recipient loses turn; skip them (they may have just finished? no,
-        # recipients gain cards so cannot have finished this turn)
-        state.current_seat = _next_unfinished(state, recipient)
+        if state.pending_penalty > 0:
+            # The recipient must decide whether to continue the chain or
+            # accept the accumulated penalty.
+            state.current_seat = recipient
+        else:
+            # A finishing attack is resolved immediately so the historical
+            # final-card penalty rule remains intact.
+            state.current_seat = _next_unfinished(state, recipient)
     elif card.kind == SKIP:
         if skip_target is None:
             msg = "skip target missing after validation"
@@ -811,6 +915,10 @@ def _step_play(state: GameState, action: EngineAction) -> Transition:
 
     # resolve card effects + penalties before finish recording
     recipient, skip_target = _resolve_card_effects(state, card, seat, events)
+    if card.kind in (DRAW_TWO, WILD_DRAW_FOUR):
+        # The amount is public through the play event without adding a new
+        # protocol action or leaking any hidden card identity.
+        play_ev["pending_penalty"] = state.pending_penalty
     _finish_if_empty(state, seat, events)
     state.turn_count += 1
     if _maybe_end_game(state, events):

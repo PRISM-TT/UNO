@@ -287,6 +287,69 @@ def test_final_card_draw_penalty_before_finish() -> None:
     assert st.finished_order[0] == 0
 
 
+def test_penalty_cards_stack_and_accumulate() -> None:
+    """Draw Two answers Draw Two; Wild Draw Four answers either multiplier."""
+    st = engine.new_game(GameConfig(), seed=12)
+    st.phase = engine.TURN
+    st.finished_set = set()
+    st.finished_order = []
+    top = next(
+        c
+        for c in build_canonical_deck()
+        if c.color == "red" and c.kind == "number" and c.value == 1
+    )
+    red_draw2 = next(
+        c for c in build_canonical_deck() if c.color == "red" and c.kind == "draw_two"
+    )
+    blue_draw2 = next(
+        c for c in build_canonical_deck() if c.color == "blue" and c.kind == "draw_two"
+    )
+    wd4 = next(c for c in build_canonical_deck() if c.kind == "wild_draw_four")
+    filler = next(
+        c
+        for c in build_canonical_deck()
+        if c.color == "green" and c.kind == "number" and c.value == 0
+    )
+    st.discard_pile = [top]
+    st.active_color = "red"
+    st.direction = 1
+    st.draw_pile = [filler] * 12
+    # Seat 2 keeps a red card so the WD4 would be illegal as an ordinary play;
+    # it is still legal as a response to the pending multiplier.
+    st.hands = [[red_draw2, filler], [blue_draw2, filler], [wd4, top], [filler]]
+    st.current_seat = 0
+
+    assert engine.step(st, EngineAction(type="play", card_uid=red_draw2.uid)).ok
+    assert st.pending_penalty == 2
+    assert st.current_seat == 1
+    assert len(st.hands[1]) == 2
+    legal = engine.legal_actions(st)
+    assert any(a.card_uid == blue_draw2.uid for a in legal)
+    assert any(a.card_uid is None and a.type == "draw" for a in legal)
+
+    assert engine.step(st, EngineAction(type="play", card_uid=blue_draw2.uid)).ok
+    assert st.pending_penalty == 4
+    assert st.current_seat == 2
+    legal = engine.legal_actions(st)
+    assert any(a.card_uid == wd4.uid for a in legal)
+    assert engine.step(st, EngineAction(type="play", card_uid=wd4.uid, color="blue")).ok
+    assert st.pending_penalty == 8
+    assert st.current_seat == 3
+
+    # A Draw Two cannot answer a Wild Draw Four; accepting the chain draws all
+    # accumulated cards and then advances past the recipient.
+    st.hands[3] = [blue_draw2]
+    assert engine.legal_actions(st) == [EngineAction(type="draw")]
+    before = len(st.hands[3])
+    tr = engine.step(st, EngineAction(type="draw"))
+    assert tr.ok
+    assert tr.events[0]["type"] == "penalty_draw"
+    assert tr.events[0]["count"] == 8
+    assert len(st.hands[3]) == before + 8
+    assert st.pending_penalty == 0
+    assert st.current_seat == 0
+
+
 def test_recycle_and_exhaustion() -> None:
     """Drawing recycles the discard pool and stops when nothing remains."""
     st = engine.new_game(GameConfig(), seed=11)

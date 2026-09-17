@@ -34,8 +34,12 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 - Wild: always playable; player chooses active colour as part of the action.
 - Wild Draw Four: playable **only** when the hand contains no card whose
   colour equals the active colour (wilds ignored). Engine enforces.
-- Draw Two / Wild Draw Four: recipient draws 2/4 (as many as possible when
-  short) and loses their turn. No stacking.
+- Penalty stacking: while a Draw Two / Wild Draw Four penalty is unresolved,
+  the recipient may either accept the accumulated penalty or continue it.
+  Draw Two may be stacked only on Draw Two; Wild Draw Four may be stacked on
+  either multiplier. A stacked Wild Draw Four is legal even when the hand has
+  a card matching the active colour. Accepting the chain draws the full
+  accumulated amount (as many as possible when short) and loses the turn.
 - Skip: next player in current direction is skipped.
 - Reverse: direction flips, then play proceeds to the next player in the new
   direction.
@@ -56,7 +60,8 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 ## 5. Turn counting and limit
 
 - One completed turn = one seat opportunity resolving (play, draw→auto-keep,
-  keep, or play-drawn), including any penalty skip it causes.
+  keep, play-drawn, or accepting a penalty), including any penalty skip it
+  causes.
 - `CHOOSE_INITIAL_COLOR` is not a turn.
 - `AFTER_DRAW` is part of the same turn, not a new one.
 - `turn_count` increments once per resolved turn.
@@ -74,8 +79,10 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 
 - Players finish in the order they empty their hands.
 - Finished seats are skipped for all future turn advancement and penalties.
-- Any final-card draw penalty (Draw Two / Wild Draw Four) is applied **before**
-  recording the finish. Skip/Reverse effects of a finishing card also apply.
+- A final-card Draw Two / Wild Draw Four is applied before recording the finish
+  when its recipient has no compatible stack; otherwise the winner is recorded
+  and the recipient may continue the multiplier chain. Skip/Reverse effects of
+  a finishing card also apply.
 - A finishing Wild / Wild Draw Four still sets the active colour.
 - When 3 seats have finished, the last unfinished seat is automatically 4th
   and the game ends. `placements` has length 4.
@@ -90,7 +97,8 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 Phases: `SETUP` (transient, never returned by `new_game`), `CHOOSE_INITIAL_COLOR`,
 `TURN`, `AFTER_DRAW`, `FINISHED`.
 
-- Penalty draws resolve inside the engine; the penalised seat is never asked.
+- A penalty recipient is asked to stack or accept the accumulated penalty;
+  penalty draws then resolve inside the engine and skip that recipient.
 - `step` rejects invalid actions without partial mutation.
 
 ## 9. Observation privacy (per-decision broadcast)
@@ -117,4 +125,6 @@ Within a category: fixed colour order (red, yellow, green, blue), then value
 Wild colour variants are ordered by most-common colour in the acting hand;
 ties break by fixed colour order.
 `draw` / `keep` / `choose_color` have exactly one variant each where legal;
-their ordering is trivial.
+their ordering is trivial. While a penalty is pending, `draw` is the
+accept-penalty option and compatible multiplier cards are offered as `play`
+actions.
