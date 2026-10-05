@@ -18,13 +18,53 @@ teams → FastAPI portal → SQLite (WAL) + local artifacts
 portal → worker(s) → MatchWorker → 4 containers → engine
 ```
 
-No Kubernetes/broker in v1: workers claim jobs via expiring leases and renew
-while active. Start portal + N workers:
+Workers claim jobs via expiring leases and renew while active. A dispatcher
+uses a bounded thread pool: each job and heartbeat owns a separate SQLite
+connection. Start a portal and dispatcher:
 
 ```sh
 uv run triad-uno server --db data/triad.db --artifacts data/artifacts &
 uv run triad-uno worker --db data/triad.db --artifacts data/artifacts --worker-id w1 &
 ```
+
+Create the evaluation with the intended concurrency before starting workers.
+For two concurrent CPU games, the authenticated `POST /api/admin/eval` body is:
+
+```json
+{
+  "eval_id": "final",
+  "appearances_per_team": 1000,
+  "resources": {"match_concurrency": 2, "startup_concurrency": 1}
+}
+```
+
+With 40 teams this schedules 10,000 games. Then run:
+
+```sh
+uv run triad-uno worker --db data/triad.db --artifacts data/artifacts --worker-id w1 --eval-id final --concurrency 2
+```
+
+Omitting `--concurrency` uses the frozen cap. The flag can lower the number of
+active jobs but cannot raise the frozen cap. Defaults remain one game and one
+agent startup at a time. `--max-games` bounds submitted jobs, including practice
+jobs and retries, across the whole dispatcher. Three failed attempts for the
+same job stop new dispatch and return a nonzero exit status with the errors.
+
+The published default host budget is 9 CPUs, 50 GiB RAM, and 48 GiB GPU memory.
+Set `--host-cpus`, `--host-ram-gib`, and `--host-gpu-gib` to the capacities allocated
+to this evaluator when using another host. Checks reserve all four agents for
+every possible active game: with the default per-agent limits, two games require
+8 CPUs and 32 GiB RAM. Two fully GPU-backed games require 64 GiB of GPU allowance,
+so the default 48 GiB host rejects that configuration. CPU-only games do not
+reserve GPU memory. CPU/RAM/VRAM headroom and actual throughput still need the
+pre-event rehearsal.
+
+On Linux/macOS, processes sharing the same artifact directory share match and
+startup file locks under `.host-admission`. They must use the same frozen
+resource settings and host budgets; mismatched active profiles are rejected.
+The OS releases slots if a process dies. Keep the same artifact directory for
+all dispatchers on a host, and do not delete its lock files during execution.
+The shared startup limit bounds model-loading spikes across those processes.
 
 ## Controls
 

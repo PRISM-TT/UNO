@@ -11,7 +11,7 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -22,6 +22,7 @@ from . import evaluation as eval_mod
 from . import practice as practice_mod
 from . import replay as replay_mod
 from . import store, submissions
+from .resources import RESOURCE_KEYS, resource_settings
 
 JsonDict = dict[str, Any]
 
@@ -275,10 +276,22 @@ def admin_eval(payload: JsonDict, _: Annotated[str, Depends(admin_auth)]) -> Jso
         conn,
         eval_id,
         eval_mod.ScheduleSpec(teams, appearances, sched_seed),
-        {"match_concurrency": 1, "decision_deadline_s": 5.0, "startup_deadline_s": 60.0},
+        _eval_resources(payload),
     )
     store.log_admin(conn, "organizer", "create_eval", eval_id)
     return {"manifest": manifest, "progress": eval_mod.eval_progress(conn, eval_id)}
+
+
+def _eval_resources(payload: JsonDict) -> JsonDict:
+    """Validate and freeze the organizer's explicit execution budgets."""
+    values = payload.get("resources", {})
+    if not isinstance(values, dict):
+        raise HTTPException(400, "resources must be an object")
+    try:
+        settings = asdict(resource_settings(values))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {k: v for k, v in settings.items() if k in RESOURCE_KEYS}
 
 
 @app.get("/api/admin/progress")

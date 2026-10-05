@@ -98,17 +98,31 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS scheduled_queue ON scheduled_games(eval_id,status,game_no);
+CREATE INDEX IF NOT EXISTS attempt_expiry ON attempts(status,lease_expires);
+CREATE INDEX IF NOT EXISTS practice_queue ON practice_jobs(state,created_at);
+CREATE INDEX IF NOT EXISTS practice_expiry ON practice_jobs(state,lease_expires);
 """
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
+def connect(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
     """Open (creating if needed) the SQLite database and apply the schema."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=30.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
+    if initialize:
+        conn.executescript(SCHEMA)
     return conn
+
+
+def independent_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Open a separate connection for a lease heartbeat on a file-backed DB."""
+    path = conn.execute("PRAGMA database_list").fetchone()["file"]
+    if not path:
+        msg = "background lease renewal requires a file-backed database"
+        raise ValueError(msg)
+    return connect(path, initialize=False)
 
 
 def now() -> float:

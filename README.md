@@ -16,8 +16,19 @@ the separate **unoSDK** repository.
 - Quick sim: `uv run triad-uno play --seed 1 --games 5`
 - Validate an agent: `uv run triad-uno validate-agent --cmd "uv run python /path/to/agent.py" --games 3 --restart-test`
 - Four-agent match: `uv run triad-uno match --cmd "uv run python /path/to/agent.py" --seats 0,1,2,3 --games 1`
+- Parallel matches: `uv run triad-uno match --cmd "python3 /path/to/agent.py" --games 10000 --concurrency 2`
 - GPU probe: `uv run triad-uno gpu-report`
 - Portal: `uv run triad-uno server --db data/triad.db --artifacts data/artifacts`
 - Worker: `uv run triad-uno worker --db data/triad.db --artifacts data/artifacts --worker-id w1`
 - Schedule audit: `uv run triad-uno schedule --teams a,b,c,d,e,f,g,h --appearances 4 --seed 7`
 - Standings: `uv run triad-uno standings --db data/triad.db --eval-id final`
+
+`match --concurrency N` now executes up to N games concurrently, with isolated
+agent sessions and per-game baseline agents. `play --concurrency N` also supports
+threaded baseline simulation. The pool submits only N jobs at a time and prints
+results in input order. Agent programs run in separate processes; in-process
+Python baseline simulations do not gain the same CPU parallelism.
+
+Official evaluation workers default to the frozen manifest's
+`resources.match_concurrency`. See [the runbook](docs/runbook.md) for creating a
+parallel evaluation and sizing its host budgets.

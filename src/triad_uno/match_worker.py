@@ -21,10 +21,10 @@ backends, admission wiring, GPU quiescence, and the four-agent game loop.
 
 from __future__ import annotations
 
+import copy
 import shutil
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
@@ -40,12 +40,13 @@ from .agent_session import (
     record_spawn_result,
     run_initial_handshakes,
 )
+from .concurrency import bounded_map
 from .engine import EngineAction, GameConfig, GameState
 from .gpu import GpuReport, probe_gpu
 from .resources import AdmissionController, MatchResources
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from .agent_session import (
         BaselineAgent,
@@ -247,19 +248,20 @@ class MatchWorker:
     @property
     def healthy(self) -> bool:
         """Return True while the worker may keep scheduling matches."""
-        return self.unhealthy_reason is None
+        return self.unhealthy_reason is None and self.admission.unhealthy_reason is None
 
     def _mark_unhealthy(self, reason: str) -> None:
         """Latch the first cleanup/quiescence failure reason."""
         if self.unhealthy_reason is None:
             self.unhealthy_reason = reason
+        self.admission.mark_unhealthy(reason)
 
     def _check_ready(self, specs: dict[int, SeatSpec]) -> None:
         """Reject unhealthy workers, impossible resources, and missing daemons."""
         if not self.healthy:
-            reason = self.unhealthy_reason or "worker unhealthy"
+            reason = self.unhealthy_reason or self.admission.unhealthy_reason or "worker unhealthy"
             raise WorkerUnhealthyError(reason)
-        static_err = self.admission.check_static()
+        static_err = self.admission.check_static(gpu=any(spec.gpu for spec in specs.values()))
         if static_err is not None:
             msg = f"resource config rejected: {static_err}"
             raise ValueError(msg)
@@ -349,6 +351,21 @@ class MatchWorker:
         chaos_kill: dict[int, list[int]] | None = None,
     ) -> tuple[GameState, MatchResult]:
         """Run one four-agent game with deadlines, fallback, and cleanup."""
+        self.admission.acquire_match()
+        try:
+            return self._run_match(seed, specs, config, game_id, chaos_kill)
+        finally:
+            self.admission.release_match()
+
+    def _run_match(
+        self,
+        seed: int,
+        specs: dict[int, SeatSpec],
+        config: GameConfig | None,
+        game_id: str | None,
+        chaos_kill: dict[int, list[int]] | None,
+    ) -> tuple[GameState, MatchResult]:
+        """Execute an admitted match; every session is local to this call."""
         self._check_ready(specs)
         config = config or GameConfig()
         game_id = game_id or f"g{seed}"
@@ -425,7 +442,7 @@ class MatchWorker:
 
 def run_matches_concurrent(
     worker: MatchWorker,
-    jobs: list[tuple[int, dict[int, SeatSpec]]],
+    jobs: Iterable[tuple[int, dict[int, SeatSpec]]],
     max_workers: int | None = None,
 ) -> list[MatchResult | None]:
     """Run several matches honoring the worker's admission semaphore.
@@ -433,19 +450,18 @@ def run_matches_concurrent(
     The evaluation manifest freezes one MatchResources; this helper only
     bounds parallelism, it never changes per-agent limits mid-run.
     """
-    max_workers = max_workers or worker.resources.match_concurrency
-    results: list[MatchResult | None] = [None] * len(jobs)
+    if max_workers is None:
+        max_workers = worker.resources.match_concurrency
 
-    def one(idx: int) -> None:
+    def one(job: tuple[int, tuple[int, dict[int, SeatSpec]]]) -> MatchResult:
         """Run a single queued match and store its result."""
-        seed, specs = jobs[idx]
-        worker.admission.acquire_match()
-        try:
-            _, res = worker.run_match(seed, specs, game_id=f"g{seed}")
-            results[idx] = res
-        finally:
-            worker.admission.release_match()
+        index, (seed, specs) = job
+        match = MatchWorker(
+            resources=worker.resources,
+            admission=worker.admission,
+            baselines=copy.deepcopy(worker.baselines),
+        )
+        _, res = match.run_match(seed, specs, game_id=f"g{seed}-{index}")
+        return res
 
-    with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        list(ex.map(one, range(len(jobs))))
-    return results
+    return list(bounded_map(one, enumerate(jobs), max_workers))

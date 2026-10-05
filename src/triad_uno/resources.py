@@ -8,11 +8,45 @@ evaluation configuration.
 
 from __future__ import annotations
 
+import math
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, TypedDict, cast
+
+from .host_slots import HostSlots
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 # In-container tmpfs mount target; assembled to avoid a bare host temp path.
 TMPFS_MOUNT = "/" + "tmp"
+
+
+class ResourceSettings(TypedDict, total=False):
+    """Organizer-configurable budgets frozen into an evaluation."""
+
+    match_concurrency: int
+    cpu_per_agent: float
+    ram_per_agent_gib: float
+    gpu_mem_per_agent_gib: float
+    startup_deadline_s: float
+    decision_deadline_s: float
+    startup_concurrency: int
+    tmp_gib: float
+
+
+RESOURCE_KEYS = frozenset(ResourceSettings.__optional_keys__)
+
+
+def resource_settings(values: Mapping[str, object]) -> MatchResources:
+    """Parse and validate the supported resource settings."""
+    unknown = set(values) - RESOURCE_KEYS
+    if unknown:
+        msg = f"unknown resource settings: {sorted(unknown)}"
+        raise ValueError(msg)
+    return MatchResources(**cast("ResourceSettings", dict(values)))
 
 
 @dataclass(frozen=True)
@@ -31,6 +65,24 @@ class MatchResources:
     checkpoint_mib: float = 1.0
     line_mib: float = 4.0
     stderr_mib: float = 10.0
+
+    def __post_init__(self) -> None:
+        """Reject invalid pool sizes and resource budgets before starting work."""
+        for concurrency in (self.match_concurrency, self.startup_concurrency):
+            if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+                msg = "match/startup concurrency must be positive integers"
+                raise ValueError(msg)
+        for value in (
+            self.cpu_per_agent,
+            self.ram_per_agent_gib,
+            self.gpu_mem_per_agent_gib,
+            self.startup_deadline_s,
+            self.decision_deadline_s,
+            self.tmp_gib,
+        ):
+            if not math.isfinite(value) or value <= 0:
+                msg = "resource limits and deadlines must be finite and positive"
+                raise ValueError(msg)
 
     def docker_flags(self, *, gpu: bool) -> list[str]:
         """Isolation + limit flags shared by every agent container."""
@@ -72,18 +124,50 @@ class AdmissionController:
     host_cpus: float = 9.0
     host_ram_gib: float = 50.0
     host_gpu_gib: float = 48.0
+    lock_dir: Path | None = None
+    unhealthy_reason: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         """Create the match and startup semaphores from the resources."""
         self._match_sem = threading.Semaphore(self.resources.match_concurrency)
         self._startup_sem = threading.Semaphore(self.resources.startup_concurrency)
+        self._health_lock = threading.Lock()
+        for value in (self.host_cpus, self.host_ram_gib, self.host_gpu_gib):
+            if not math.isfinite(value) or value < 0:
+                msg = "host capacities must be finite and non-negative"
+                raise ValueError(msg)
+        self._held = threading.local()
+        self._host_slots = (
+            None
+            if self.lock_dir is None
+            else HostSlots(
+                self.lock_dir,
+                {
+                    "resources": asdict(self.resources),
+                    "cpus": self.host_cpus,
+                    "ram_gib": self.host_ram_gib,
+                    "gpu_gib": self.host_gpu_gib,
+                },
+            )
+        )
 
-    def check_static(self) -> str | None:
+    def close(self) -> None:
+        """Close process-wide locks after all matches have finished."""
+        if self._host_slots is not None:
+            self._host_slots.close()
+
+    def mark_unhealthy(self, reason: str) -> None:
+        """Stop all matches sharing this controller after a cleanup failure."""
+        with self._health_lock:
+            if self.unhealthy_reason is None:
+                self.unhealthy_reason = reason
+
+    def check_static(self, *, gpu: bool = True) -> str | None:
         """Reject impossible configs before any game starts."""
         r = self.resources
-        need_cpu = 4 * r.cpu_per_agent
-        need_ram = 4 * r.ram_per_agent_gib
-        need_gpu = 4 * r.gpu_mem_per_agent_gib
+        need_cpu = 4 * r.cpu_per_agent * r.match_concurrency
+        need_ram = 4 * r.ram_per_agent_gib * r.match_concurrency
+        need_gpu = 4 * r.gpu_mem_per_agent_gib * r.match_concurrency if gpu else 0
         if need_cpu > self.host_cpus:
             return f"needs {need_cpu:g} CPUs, host has {self.host_cpus:g}"
         if need_ram > self.host_ram_gib:
@@ -94,16 +178,46 @@ class AdmissionController:
 
     def acquire_match(self, timeout: float | None = None) -> bool:
         """Acquire a match slot, blocking up to timeout seconds (or forever)."""
-        return self._match_sem.acquire(timeout=timeout if timeout is not None else -1)
+        return self._acquire("match", self._match_sem, self.resources.match_concurrency, timeout)
 
     def release_match(self) -> None:
         """Release a previously acquired match slot."""
-        self._match_sem.release()
+        self._release("match", self._match_sem)
 
     def acquire_startup(self, timeout: float | None = None) -> bool:
         """Acquire the startup slot, blocking up to timeout seconds (or forever)."""
-        return self._startup_sem.acquire(timeout=timeout if timeout is not None else -1)
+        return self._acquire(
+            "startup", self._startup_sem, self.resources.startup_concurrency, timeout
+        )
 
     def release_startup(self) -> None:
         """Release a previously acquired startup slot."""
-        self._startup_sem.release()
+        self._release("startup", self._startup_sem)
+
+    def _acquire(
+        self, kind: str, semaphore: threading.Semaphore, count: int, timeout: float | None
+    ) -> bool:
+        started = time.monotonic()
+        if not semaphore.acquire(timeout=timeout if timeout is not None else -1):
+            return False
+        if self._host_slots is None:
+            return True
+        try:
+            remaining = (
+                None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+            )
+            slot = self._host_slots.acquire(kind, count, remaining)
+            if slot is not None:
+                setattr(self._held, kind, slot)
+                return True
+        except BaseException:
+            semaphore.release()
+            raise
+        semaphore.release()
+        return False
+
+    def _release(self, kind: str, semaphore: threading.Semaphore) -> None:
+        if self._host_slots is not None:
+            getattr(self._held, kind).close()
+            delattr(self._held, kind)
+        semaphore.release()

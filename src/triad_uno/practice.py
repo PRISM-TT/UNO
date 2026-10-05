@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,7 +20,7 @@ from . import store
 from .baselines import HeuristicAgent, RandomAgent
 from .engine import GameConfig
 from .match_worker import MatchWorker, SeatSpec
-from .resources import MatchResources
+from .resources import AdmissionController, MatchResources
 from .submissions import _local_command, _materialize, safe_extract
 
 if TYPE_CHECKING:
@@ -160,7 +161,10 @@ def _resolve_spec(
 
 
 def run_practice_job(
-    conn: sqlite3.Connection, job: dict[str, Any], artifact_dir: Path
+    conn: sqlite3.Connection,
+    job: dict[str, Any],
+    artifact_dir: Path,
+    admission: AdmissionController | None = None,
 ) -> dict[str, Any]:
     """Run one leased practice job and persist its summary result."""
     cfg = json.loads(job["config"])
@@ -176,7 +180,7 @@ def run_practice_job(
                 (store.dumps(result), job["id"]),
             )
             return result
-        return _run_practice_games(conn, job, artifact_dir, spec, (games, kind))
+        return _run_practice_games(conn, job, artifact_dir, spec, (games, kind, admission))
     finally:
         for context in local_contexts:
             shutil.rmtree(context, ignore_errors=True)
@@ -187,15 +191,24 @@ def _run_practice_games(
     job: dict[str, Any],
     artifact_dir: Path,
     spec: SeatSpec,
-    practice_config: tuple[int, str],
+    practice_config: tuple[int, str, AdmissionController | None],
 ) -> dict[str, Any]:
     """Run practice games after the validated seat runtime is resolved."""
-    games, kind = practice_config
+    games, kind, admission = practice_config
     wins = draws = fallbacks = faults = 0
     lat_all: list[float] = []
     placements_count = [0, 0, 0, 0]
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    staged_dir = artifact_dir / ".attempts" / job["id"] / uuid.uuid4().hex
     for i in range(games):
+        owned = conn.execute(
+            "SELECT 1 FROM practice_jobs WHERE id=? AND worker_id=? AND state='running' "
+            "AND lease_expires>?",
+            (job["id"], job["worker_id"], store.now()),
+        ).fetchone()
+        if owned is None:
+            msg = "practice lease was lost during execution"
+            raise RuntimeError(msg)
         seed = PRACTICE_SEED_BASE + (abs(hash(job["id"])) % 100_000) + i
         seat = i % 4
         specs = {
@@ -216,7 +229,10 @@ def _run_practice_games(
         else:
             baselines = {s: HeuristicAgent(seed + s) for s in range(4) if s != seat}
         worker = MatchWorker(
-            resources=MatchResources(decision_deadline_s=5.0, startup_deadline_s=30.0),
+            resources=replace(admission.resources, decision_deadline_s=5.0, startup_deadline_s=30.0)
+            if admission
+            else MatchResources(decision_deadline_s=5.0, startup_deadline_s=30.0),
+            admission=admission,
             baselines=baselines,
         )
         _, res = worker.run_match(seed, specs, GameConfig(), game_id=f"{job['id']}-g{i}")
@@ -248,7 +264,7 @@ def _run_practice_games(
         # authorization; participant_view omits it from API responses.
         replay["_owner_team_id"] = job["team_id"]
         replay_mod.save_replay(
-            artifact_dir,
+            staged_dir,
             f"{job['id']}-g{i}",
             replay,
         )
@@ -273,23 +289,30 @@ def _run_practice_games(
             "n": len(lat_all),
         },
     }
-    conn.execute(
-        "UPDATE practice_jobs SET state='done', result=? WHERE id=?",
-        (store.dumps(result), job["id"]),
-    )
+    changed = conn.execute(
+        "UPDATE practice_jobs SET state='done', result=? WHERE id=? AND worker_id=? "
+        "AND state='running' AND lease_expires>?",
+        (store.dumps(result), job["id"], job["worker_id"], store.now()),
+    ).rowcount
+    if not changed:
+        msg = "practice lease was lost before completion"
+        raise RuntimeError(msg)
+    # Only the executor that accepted this job may publish its replays.
+    # A stale executor leaves attempt-local files, never public artifacts.
+    if staged_dir.exists():
+        for staged in staged_dir.glob("*.json"):
+            staged.replace(artifact_dir / staged.name)
     return result
 
 
 def expire_practice_leases(conn: sqlite3.Connection) -> int:
     """Requeue running practice jobs whose leases have expired."""
     now = store.now()
-    rows = conn.execute(
-        "SELECT id FROM practice_jobs WHERE state='running' AND lease_expires <= ?",
+    return conn.execute(
+        "UPDATE practice_jobs SET state='queued', worker_id='' "
+        "WHERE state='running' AND lease_expires <= ?",
         (now,),
-    ).fetchall()
-    for r in rows:
-        conn.execute("UPDATE practice_jobs SET state='queued', worker_id='' WHERE id=?", (r["id"],))
-    return len(rows)
+    ).rowcount
 
 
 def job_status(conn: sqlite3.Connection, job_id: str, team_id: str) -> dict[str, Any] | None:
