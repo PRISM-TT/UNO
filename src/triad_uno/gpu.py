@@ -4,7 +4,9 @@ Enforcement granularity (publish before participants begin):
 - Docker `--memory` caps system RAM, never VRAM.
 - Four containers sharing one GPU cannot get hard VRAM partitions from
   Docker alone. This module *observes* VRAM via nvidia-smi (or torch as a
-  fallback) and the worker *accounts* 8 GiB per GPU agent at admission.
+  fallback) and the worker *budgets* at most 1 GiB per GPU agent at admission.
+- The 1 GiB budget is admission accounting; it does not technically prevent
+  an agent from allocating more VRAM.
 - If post-match VRAM does not quiesce after cleanup, the worker marks
   itself unhealthy and stops scheduling (see match_worker.py) instead of
   letting a lingering process interfere with the next game.

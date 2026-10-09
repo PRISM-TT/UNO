@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 # In-container tmpfs mount target; assembled to avoid a bare host temp path.
 TMPFS_MOUNT = "/" + "tmp"
+MAX_GPU_MEM_PER_AGENT_GIB = 1.0
 
 
 class ResourceSettings(TypedDict, total=False):
@@ -56,7 +57,7 @@ class MatchResources:
     match_concurrency: int = 1
     cpu_per_agent: float = 1.0
     ram_per_agent_gib: float = 4.0
-    gpu_mem_per_agent_gib: float = 8.0
+    gpu_mem_per_agent_gib: float = MAX_GPU_MEM_PER_AGENT_GIB
     startup_deadline_s: float = 60.0
     decision_deadline_s: float = 5.0
     startup_concurrency: int = 1
@@ -83,6 +84,9 @@ class MatchResources:
             if not math.isfinite(value) or value <= 0:
                 msg = "resource limits and deadlines must be finite and positive"
                 raise ValueError(msg)
+        if self.gpu_mem_per_agent_gib > MAX_GPU_MEM_PER_AGENT_GIB:
+            msg = f"GPU allowance per agent cannot exceed {MAX_GPU_MEM_PER_AGENT_GIB:g} GiB"
+            raise ValueError(msg)
 
     def docker_flags(self, *, gpu: bool) -> list[str]:
         """Isolation + limit flags shared by every agent container."""
@@ -115,7 +119,7 @@ class AdmissionController:
     """Bounds concurrent matches and sequentializes startups.
 
     Docker RAM limits do not cap VRAM: GPU admission here is accounting
-    only (4 x 8 GiB allowance vs host total). Real VRAM is monitored
+    only (4 x 1 GiB allowance vs host total). Real VRAM is monitored
     (see gpu.py); over-subscription marks the worker unhealthy instead
     of silently degrading games.
     """

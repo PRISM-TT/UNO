@@ -51,13 +51,14 @@ jobs and retries, across the whole dispatcher. Three failed attempts for the
 same job stop new dispatch and return a nonzero exit status with the errors.
 
 The published default host budget is 9 CPUs, 50 GiB RAM, and 48 GiB GPU memory.
+Each GPU agent receives a maximum 1 GiB admission allowance; this allowance is
+not a hard VRAM cap.
 Set `--host-cpus`, `--host-ram-gib`, and `--host-gpu-gib` to the capacities allocated
 to this evaluator when using another host. Checks reserve all four agents for
 every possible active game: with the default per-agent limits, two games require
-8 CPUs and 32 GiB RAM. Two fully GPU-backed games require 64 GiB of GPU allowance,
-so the default 48 GiB host rejects that configuration. CPU-only games do not
-reserve GPU memory. CPU/RAM/VRAM headroom and actual throughput still need the
-pre-event rehearsal.
+8 CPUs and 32 GiB RAM. Two fully GPU-backed games require 8 GiB of GPU
+allowance. CPU-only games do not reserve GPU memory. CPU/RAM/VRAM headroom and
+actual throughput still need the pre-event rehearsal.
 
 On Linux/macOS, processes sharing the same artifact directory share match and
 startup file locks under `.host-admission`. They must use the same frozen
