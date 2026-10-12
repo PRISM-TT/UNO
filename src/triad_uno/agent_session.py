@@ -109,6 +109,26 @@ def write_with_deadline(stream: _HasFileno, payload: bytes, deadline: float | No
 
     Returns an error string on timeout/broken pipe, else None.
     """
+    if os.name == "nt":
+        done = threading.Event()
+        errors = []
+        def write():
+            try:
+                data = memoryview(payload)
+                while data:
+                    count = os.write(stream.fileno(), data)
+                    if not count:
+                        raise BrokenPipeError()
+                    data = data[count:]
+            except (OSError, ValueError):
+                errors.append("process pipe broken")
+            finally:
+                done.set()
+        threading.Thread(target=write, daemon=True).start()
+        remaining = None if deadline is None else max(0., deadline - time.monotonic())
+        if not done.wait(remaining):
+            return "timeout"
+        return errors[0] if errors else None
     try:
         fd = stream.fileno()
         was_blocking = os.get_blocking(fd)
@@ -237,7 +257,8 @@ class ProcSession:
         self.container_name = f"triad-uno-{game_id}-s{seat}"
 
     def spawn(
-        self, request_id: str, max_turns: int, timeout: float, deadline: float | None = None
+        self, request_id: str, max_turns: int, timeout: float, deadline: float | None = None,
+        config: JsonDict | None = None,
     ) -> tuple[object, str | None]:
         """Start the process and run the initialize handshake."""
         self._gen += 1
@@ -258,7 +279,7 @@ class ProcSession:
             msg = "process pipes missing after successful launch"
             raise AssertionError(msg)
         self._start_io_threads(stdout, stderr)
-        return self._initialize_handshake(request_id, max_turns, timeout, deadline)
+        return self._initialize_handshake(request_id, max_turns, timeout, deadline, config)
 
     def request_act(
         self,
@@ -371,10 +392,11 @@ class ProcSession:
         return None
 
     def _initialize_handshake(
-        self, request_id: str, max_turns: int, timeout: float, deadline: float | None
+        self, request_id: str, max_turns: int, timeout: float, deadline: float | None,
+        config: JsonDict | None = None,
     ) -> tuple[object, str | None]:
         """Run initialize → ready and return (checkpoint|KEEP, fault|None)."""
-        msg = protocol.build_initialize(self.game_id, self.seat, request_id, max_turns)
+        msg = protocol.build_initialize(self.game_id, self.seat, request_id, max_turns, config=config)
         deadline = deadline if deadline is not None else time.monotonic() + timeout
         send_error = self._send(msg, deadline=deadline)
         if send_error is not None:
@@ -531,7 +553,10 @@ class ProcSession:
     def _kill_process_group(self, proc: subprocess.Popen[Any]) -> None:
         """Kill the session group, falling back to the parent process if needed."""
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            elif proc.poll() is None:
+                proc.kill()
         except ProcessLookupError:
             return  # The whole group is already gone.
         except OSError:

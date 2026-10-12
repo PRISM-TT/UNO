@@ -1,3 +1,7 @@
+# Event runtime update (2026-10-11)
+
+Official competition uses `python -m triad_uno.event`, immutable Docker images, configurable 2–10 players and initial hands, one fixed deck, quota scheduling and position scoring. See [RUNNING.md](RUNNING.md) and [CHANGELOG.md](CHANGELOG.md). The historical workflows below are development/legacy interfaces.
+
 # Triad Tactics — UNO evaluation engine (Triad UNO v1)
 
 Deterministic engine and evaluation platform: four-agent execution,

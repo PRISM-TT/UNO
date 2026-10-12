@@ -1,3 +1,5 @@
+> Historical evaluator documentation. Official image events use [RUNNING.md](../RUNNING.md); its admission, scheduling, scoring and resource policies supersede this legacy path.
+
 # Phase 3: four-agent execution, GPU access, and faults
 
 Worker: `src/triad_uno/match_worker.py`. Resources: `src/triad_uno/resources.py`.

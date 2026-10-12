@@ -15,6 +15,7 @@ the local game loop (mixed subprocess + in-process seats).
 from __future__ import annotations
 
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from . import engine
@@ -97,7 +98,7 @@ def run_protocol_game(
     agent_cwds = options.get("agent_cwds")
     agent_envs = options.get("agent_envs")
     config = config or GameConfig()
-    game_id = game_id or f"g{seed}"
+    game_id = game_id or uuid.uuid4().hex
     baseline_map: Mapping[int, BaselineAgent]
     if isinstance(baselines, list):
         baseline_map = {i: a for i, a in enumerate(baselines) if a is not None}
@@ -106,6 +107,10 @@ def run_protocol_game(
     state = engine.new_game(config, seed)
     procs: dict[int, ProcSession] = {}
     stats = GameStats()
+    stats.fallbacks = dict.fromkeys(range(config.players), 0)
+    stats.restarts = dict.fromkeys(range(config.players), 0)
+    stats.decisions = dict.fromkeys(range(config.players), 0)
+    stats.latencies = {s: [] for s in range(config.players)}
     chaos: dict[int, list[int]] = chaos_kill or {}
 
     def ensure_spawn(seat: int, deadline: float | None = None) -> bool:
@@ -118,7 +123,8 @@ def run_protocol_game(
         procs[seat] = proc
         spawn_timeout = init_timeout if deadline is None else max(0.0, deadline - time.monotonic())
         checkpoint, fault = proc.spawn(
-            stats.next_rid(game_id), config.max_turns, spawn_timeout, deadline=deadline
+            stats.next_rid(game_id), config.max_turns, spawn_timeout, deadline=deadline,
+            config=config.to_dict(),
         )
         return record_spawn_result(stats, seat, checkpoint, fault)
 

@@ -14,17 +14,17 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 ## 2. Deal and setup
 
 - Shuffle with explicit seeded RNG (`random.Random(seed)`).
-- Deal 7 cards per seat, round-robin seats 0..3.
+- Use one fixed 108-card deck. Configure 2–10 players and a positive initial hand size (default 4 and 7). Deal only that many per seat round-robin. Require players × initial_hand_size <= 103 to guarantee a non-WD4 initial discard. The rest remain in the draw pile.
 - Flip one initial discard. While it is Wild Draw Four: return it to the
   draw pile, reshuffle, reveal another.
-- Choose starter uniformly from {0,1,2,3} with the same RNG.
+- Choose starter uniformly from the configured seats with the same RNG.
 - Direction starts clockwise (+1).
 - Apply initial discard:
   - number → starter acts.
   - skip → starter skipped; next seat acts.
   - draw_two → starter draws 2 (recycling/exhaustion apply) and is skipped.
   - reverse → direction becomes −1; starter is the seat immediately before
-    the selected seat in the original direction: `(selected − 1) mod 4`.
+    the selected seat in the original direction: `(selected − 1) mod players`.
   - wild → starter chooses colour (`CHOOSE_INITIAL_COLOR`), then takes a normal turn.
 - `turn_count` (completed turns) starts at 0.
 
@@ -84,13 +84,8 @@ Plus: 4×wild, 4×wild_draw_four → 108.
   and the recipient may continue the multiplier chain. Skip/Reverse effects of
   a finishing card also apply.
 - A finishing Wild / Wild Draw Four still sets the active colour.
-- When 3 seats have finished, the last unfinished seat is automatically 4th
-  and the game ends. `placements` has length 4.
-- Turn-limit draw: if `turn_count >= max_turns` with no winner yet:
-  - 0 finishers → four-way draw, `placements = []`.
-- Any turn-limit outcome is scored as a four-way draw (2.75 points each),
-    regardless of the recorded `placements` prefix. The engine still reports
-    `is_draw=True`, `placements`, and `unfinished` for auditability.
+- When players − 1 seats have finished, the remaining seat is automatically last and the game ends. `placements` then contains every seat.
+- Turn-limit outcomes retain the confirmed `placements` prefix and `unfinished` seats. Official event scoring ranks confirmed finishers first, then ties all unfinished seats across the remaining positions and splits those position rewards equally. A pure four-way 5/3/2/1 draw remains 2.75 each. Legacy all-player partial-draw scoring is superseded. See RUNNING.md.
 
 ## 8. State machine
 

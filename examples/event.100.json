@@ -1,0 +1,442 @@
+{
+  "game": {
+    "players": 4,
+    "initial_hand_size": 7,
+    "max_turns": 1000,
+    "position_points": [
+      5,
+      3,
+      2,
+      1
+    ]
+  },
+  "appearances": 5,
+  "workers": 1,
+  "teams": [
+    {
+      "team": "team#1",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#2",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#3",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#4",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#5",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#6",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#7",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#8",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#9",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#10",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#11",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#12",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#13",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#14",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#15",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#16",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#17",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#18",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#19",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#20",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#21",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#22",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#23",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#24",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#25",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#26",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#27",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#28",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#29",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#30",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#31",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#32",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#33",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#34",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#35",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#36",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#37",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#38",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#39",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#40",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#41",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#42",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#43",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#44",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#45",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#46",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#47",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#48",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#49",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#50",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#51",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#52",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#53",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#54",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#55",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#56",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#57",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#58",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#59",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#60",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#61",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#62",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#63",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#64",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#65",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#66",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#67",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#68",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#69",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#70",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#71",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#72",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#73",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#74",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#75",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#76",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#77",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#78",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#79",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#80",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#81",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#82",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#83",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#84",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#85",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#86",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#87",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#88",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#89",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#90",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#91",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#92",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#93",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#94",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#95",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#96",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#97",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#98",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#99",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#100",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "agent_policy": {
+    "cpu": 1,
+    "ram_bytes": 1073741824,
+    "scratch_bytes": 134217728,
+    "max_processes": 64,
+    "gpu_bytes": 0,
+    "startup_seconds": 60,
+    "decision_seconds": 5
+  },
+  "host": {
+    "cpu": 4,
+    "ram_bytes": 4294967296,
+    "scratch_bytes": 1073741824,
+    "gpu_devices": {},
+    "gpu_mode": "exclusive",
+    "gpu_max_agents_per_device": 4,
+    "gpu_memory_fraction": 0.8,
+    "lock_dir": "C:\\Users\\Kishlaya\\Desktop\\PRISM\\TECH TATVA\\UNO\\host-resources"
+  },
+  "runtime": {
+    "max_restarts": 2,
+    "match_timeout": 600,
+    "allocation_timeout": 600,
+    "stdout_limit": 67108864
+  }
+}

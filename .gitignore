@@ -4,3 +4,12 @@ __pycache__
 .ruff_cache/
 .pytest_cache/
 .DS_Store
+# Organizer-private and live runtime artifacts
+event-output/
+verification-output/
+host-resources/
+.test-deps/
+private-*.json
+leases.json
+*.key
+*.pem

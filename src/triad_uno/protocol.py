@@ -13,6 +13,7 @@ mirror them.
 from __future__ import annotations
 
 import json
+import math
 from typing import cast
 
 PROTOCOL_VERSION = "1.0"
@@ -39,7 +40,8 @@ def make_request_id(game_id: str, counter: int) -> str:
 
 
 def build_initialize(
-    game_id: str, seat: int, request_id: str, max_turns: int, ruleset: str = "triad-uno-v1"
+    game_id: str, seat: int, request_id: str, max_turns: int, ruleset: str = "triad-uno-v1",
+    config: JsonDict | None = None,
 ) -> JsonDict:
     """Build an ``initialize`` message for one agent seat."""
     return {
@@ -49,7 +51,7 @@ def build_initialize(
         "game_id": game_id,
         "seat": seat,
         "ruleset": ruleset,
-        "config": {"max_turns": max_turns},
+        "config": config if config is not None else {"max_turns": max_turns},
     }
 
 
@@ -108,7 +110,7 @@ def build_done(request_id: str) -> JsonDict:
 
 def dumps_line(msg: JsonDict) -> str:
     """Serialize one protocol message; raises ValueError if over the line bound."""
-    line = json.dumps(msg, separators=(",", ":"))
+    line = json.dumps(msg, separators=(",", ":"), allow_nan=False)
     if len(line.encode("utf-8")) > MAX_PROTOCOL_LINE:
         err = "protocol message exceeds 4 MiB line limit"
         raise ValueError(err)
@@ -119,7 +121,7 @@ def checkpoint_size(value: object) -> int:
     """Return the serialized UTF-8 byte size of a checkpoint value."""
     if value is None:
         return 0
-    return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+    return len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8"))
 
 
 def is_checkpoint_ok(value: object) -> bool:
@@ -144,7 +146,14 @@ def _bad(reason: str) -> str:
 
 def _validate_organizer_body(mtype: str, msg: JsonDict) -> str | None:
     if mtype == "initialize":
-        return None if msg.get("seat") in (0, 1, 2, 3) else _bad("invalid seat")
+        config = msg.get("config", {})
+        if not isinstance(config, dict):
+            return _bad("invalid config")
+        players = config.get("players", 4)
+        if type(players) is not int or not 2 <= players <= 10:
+            return _bad("invalid players")
+        seat = msg.get("seat")
+        return None if type(seat) is int and 0 <= seat < players else _bad("invalid seat")
     if mtype == "act":
         if not isinstance(msg.get("observation"), dict):
             return _bad("act requires observation")
@@ -195,6 +204,13 @@ def validate_agent_response(
     """
     if not isinstance(msg, dict):
         return _bad("response must be an object")
+    allowed = {"type", "request_id"}
+    if expected_type in ("action", "ready"):
+        allowed.add("agent_state")
+    if expected_type == "action":
+        allowed.add("action_id")
+    if set(msg) - allowed:
+        return _bad("unexpected response fields")
     if msg.get("type") != expected_type:
         return _bad(f"expected {expected_type}")
     if msg.get("request_id") != expected_request_id:
@@ -219,10 +235,31 @@ def parse_line(line: str | bytes) -> tuple[JsonDict | None, str | None]:
     if not line:
         return None, _bad("empty response")
     try:
-        parsed = json.loads(line)
+        parsed = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float,
+                            object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         return None, _bad("response is not valid json")
     return cast("JsonDict", parsed), None
+
+
+def _reject_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite JSON number")
+    return result
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 OBSERVATION_KEYS = frozenset(

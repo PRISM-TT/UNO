@@ -13,7 +13,9 @@ No Docker / DB / ML dependencies. Only stdlib.
 from __future__ import annotations
 
 import copy
+import math
 import random
+import secrets
 from dataclasses import dataclass, field
 
 from .cards import (
@@ -50,6 +52,39 @@ class GameConfig:
 
     max_turns: int = 1000
     ruleset_version: str = RULESET_VERSION
+    players: int = 4
+    initial_hand_size: int = 7
+    position_points: tuple[float, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.players) is not int or not 2 <= self.players <= 10:
+            raise ValueError("players must be an integer from 2 to 10")
+        if type(self.initial_hand_size) is not int or self.initial_hand_size < 1:
+            raise ValueError("initial_hand_size must be a positive integer")
+        # Reserve five cards: four could be WD4, which cannot start the discard.
+        if self.players * self.initial_hand_size > 103:
+            raise ValueError("one 108-card deck must retain at least five cards to guarantee a legal initial discard")
+        if type(self.max_turns) is not int or self.max_turns < 1:
+            raise ValueError("max_turns must be a positive integer")
+        if self.ruleset_version != RULESET_VERSION:
+            raise ValueError("unsupported UNO ruleset")
+        if self.position_points is None:
+            self.position_points = (5., 3., 2., 1.) if self.players == 4 else tuple(float(i) for i in range(self.players, 0, -1))
+        self.position_points = tuple(self.position_points)
+        if len(self.position_points) != self.players or any(
+            type(p) not in (int, float) or not math.isfinite(p) or p < 0
+            for p in self.position_points
+        ):
+            raise ValueError("position_points must contain one finite nonnegative number per player")
+        if any(a < b for a, b in zip(self.position_points, self.position_points[1:])):
+            raise ValueError("position_points must be non-increasing")
+        if not math.isfinite(sum(self.position_points)):
+            raise ValueError("position_points total must be finite")
+
+    def to_dict(self) -> JsonDict:
+        return {"max_turns": self.max_turns, "players": self.players,
+                "initial_hand_size": self.initial_hand_size,
+                "position_points": list(self.position_points), "ruleset_version": self.ruleset_version}
 
 
 @dataclass
@@ -199,8 +234,8 @@ def _stackable_cards(state: GameState, seat: int) -> list[Card]:
 
 def _next_unfinished(state: GameState, seat: int, direction: int | None = None) -> int:
     d = state.direction if direction is None else direction
-    for _ in range(SEATS):
-        seat = (seat + d) % SEATS
+    for _ in range(state.config.players):
+        seat = (seat + d) % state.config.players
         if seat not in state.finished_set:
             return seat
     msg = "no unfinished seats (game should have ended)"
@@ -208,7 +243,7 @@ def _next_unfinished(state: GameState, seat: int, direction: int | None = None) 
 
 
 def _remaining_unfinished(state: GameState) -> list[int]:
-    return [s for s in range(SEATS) if s not in state.finished_set]
+    return [s for s in range(state.config.players) if s not in state.finished_set]
 
 
 def _base_event(state: GameState, etype: str, seat: int | None) -> JsonDict:
@@ -341,7 +376,7 @@ def _apply_initial_effects(state: GameState, initial: Card, selected: int) -> No
         state.phase = TURN
     elif initial.kind == REVERSE:
         state.direction = -1
-        starter = (selected - 1) % SEATS
+        starter = (selected - 1) % state.config.players
         # starter cannot be finished at setup; keep as computed
         state.history.append(
             {
@@ -361,16 +396,17 @@ def _apply_initial_effects(state: GameState, initial: Card, selected: int) -> No
         raise RuntimeError(msg)
 
 
-def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
+def new_game(config: GameConfig | None = None, seed: int | None = None) -> GameState:
     """Deal and return a fresh game state for the given config and seed."""
     config = config or GameConfig()
+    seed = secrets.randbits(256) if seed is None else seed
     rng = random.Random(seed)
     deck = build_canonical_deck()
     rng.shuffle(deck)
-    hands: list[list[Card]] = [[], [], [], []]
+    hands: list[list[Card]] = [[] for _ in range(config.players)]
     draw_pile = deck
-    for _ in range(7):
-        for s in range(SEATS):
+    for _ in range(config.initial_hand_size):
+        for s in range(config.players):
             hands[s].append(draw_pile.pop())
 
     # initial discard (WD4 reshuffle rule)
@@ -385,7 +421,7 @@ def new_game(config: GameConfig | None = None, seed: int = 0) -> GameState:
 
     active_color = None if initial.kind == WILD else initial.color
 
-    selected = rng.randrange(SEATS)
+    selected = rng.randrange(config.players)
     direction = 1
     history: list[JsonDict] = []
     state = GameState(
@@ -522,7 +558,7 @@ def observe(state: GameState, seat: int) -> JsonDict:
     drawn ref in AFTER_DRAW, and explicit legal actions with request-scoped
     ids a0.. in canonical order (a0 == fallback).
     """
-    if not 0 <= seat < SEATS:
+    if not 0 <= seat < state.config.players:
         msg = "seat must be 0..3"
         raise ValueError(msg)
     hand = state.hands[seat]
@@ -701,15 +737,15 @@ def _finish_if_empty(state: GameState, seat: int, events: list[JsonDict]) -> Non
 
 
 def _maybe_end_game(state: GameState, events: list[JsonDict]) -> bool:
-    if len(state.finished_order) >= SEATS - 1:
+    if len(state.finished_order) >= state.config.players - 1:
         remaining = _remaining_unfinished(state)
         if remaining:
             # auto-place the last seat
             last = remaining[0]
-            if len(state.finished_order) == SEATS - 1:
+            if len(state.finished_order) == state.config.players - 1:
                 state.finished_set.add(last)
                 state.finished_order.append(last)
-                events.append({**_base_event(state, "finish_auto", last), "placement": SEATS})
+                events.append({**_base_event(state, "finish_auto", last), "placement": state.config.players})
         state.outcome = Outcome(
             placements=list(state.finished_order), is_draw=False, unfinished=[], reason="all_placed"
         )
