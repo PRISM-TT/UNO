@@ -127,6 +127,11 @@ admission additionally inspects every image, checks all complete tables fit,
 then preflights initialization, UNO action phases, a real restart/checkpoint,
 and shutdown. Identical digest copies share one preflight report.
 
+The checked-in example manifests use `/tmp/triad-uno-host-resources` as a
+portable POSIX sample path. Set `host.lock_dir` to a shared, persistent absolute
+directory on the organizer host before running them; on Windows, use a Windows
+absolute path.
+
 CPU container validation and event execution:
 
 ```powershell

@@ -81,7 +81,7 @@
     "gpu_mode": "shared",
     "gpu_max_agents_per_device": 4,
     "gpu_memory_fraction": 0.8,
-    "lock_dir": "C:\\Users\\Kishlaya\\Desktop\\PRISM\\TECH TATVA\\UNO\\host-resources"
+    "lock_dir": "/tmp/triad-uno-host-resources"
   },
   "runtime": {
     "max_restarts": 2,
