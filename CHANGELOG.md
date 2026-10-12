@@ -152,5 +152,8 @@ gated 12-team test, resource semantics, remaining risks and artifact privacy.
 - Updated upstream bundled local evaluators and their hash/revision provenance
   to the merged organizer. Their local match tools now accept configurable UNO
   players and initial hands; UNO has no deck-count command-line option.
+- Canonicalized local evaluator vendor paths and hashes for Windows/Linux
+  portability, and pinned bundled text files to LF endings. Removed trailing
+  blank lines from two new runtime modules for clean release diffs.
 - Vendor synchronization no longer requires the optional personal `uno-agent`
   folder, so the three published repositories can be cloned independently.

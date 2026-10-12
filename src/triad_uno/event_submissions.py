@@ -179,4 +179,3 @@ def resolve_backend(backend: Backend, trusted_development: bool = False) -> Back
     if backend == "docker" and not docker_available():
         raise RuntimeError("Docker is required for official evaluation")
     return backend
-

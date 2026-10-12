@@ -416,4 +416,3 @@ def run_commands(commands, seed=None, config=None, timeout=5., init_timeout=60.,
             raise CleanupError("; ".join(errors))
     diagnostics["execution_end_ns"] = time.time_ns()
     return RunnerResult(state, fallbacks, faults, latencies, trace, diagnostics, checkpoints)
-
