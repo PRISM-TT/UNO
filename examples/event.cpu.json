@@ -1,0 +1,58 @@
+{
+  "game": {
+    "players": 4,
+    "initial_hand_size": 7,
+    "max_turns": 1000,
+    "position_points": [
+      5,
+      3,
+      2,
+      1
+    ]
+  },
+  "appearances": 5,
+  "workers": 1,
+  "teams": [
+    {
+      "team": "team#1",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#2",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#3",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "team": "team#4",
+      "image": "registry.example.org/uno/fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "agent_policy": {
+    "cpu": 1,
+    "ram_bytes": 1073741824,
+    "scratch_bytes": 134217728,
+    "max_processes": 64,
+    "gpu_bytes": 0,
+    "startup_seconds": 60,
+    "decision_seconds": 5
+  },
+  "host": {
+    "cpu": 4,
+    "ram_bytes": 4294967296,
+    "scratch_bytes": 1073741824,
+    "gpu_devices": {},
+    "gpu_mode": "exclusive",
+    "gpu_max_agents_per_device": 4,
+    "gpu_memory_fraction": 0.8,
+    "lock_dir": "/tmp/triad-uno-host-resources"
+  },
+  "runtime": {
+    "max_restarts": 2,
+    "match_timeout": 600,
+    "allocation_timeout": 600,
+    "stdout_limit": 67108864
+  }
+}

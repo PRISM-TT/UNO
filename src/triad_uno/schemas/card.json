@@ -4,11 +4,44 @@
   "title": "CardView",
   "description": "Public view of one card. Wild cards have color=null; number cards carry value 0-9.",
   "type": "object",
-  "required": ["color", "kind", "value"],
+  "required": [
+    "color",
+    "kind",
+    "value"
+  ],
   "properties": {
-    "color": {"type": ["string", "null"], "enum": ["red", "yellow", "green", "blue", null]},
-    "kind": {"type": "string", "enum": ["number", "skip", "reverse", "draw_two", "wild", "wild_draw_four"]},
-    "value": {"type": ["integer", "null"], "minimum": 0, "maximum": 9}
+    "color": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "red",
+        "yellow",
+        "green",
+        "blue",
+        null
+      ]
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "number",
+        "skip",
+        "reverse",
+        "draw_two",
+        "wild",
+        "wild_draw_four"
+      ]
+    },
+    "value": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 9
+    }
   },
   "additionalProperties": false
 }

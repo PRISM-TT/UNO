@@ -1,3 +1,5 @@
+> Historical evaluator documentation. Official image events use [RUNNING.md](../RUNNING.md); its admission, scheduling, scoring and resource policies supersede this legacy path.
+
 # Evaluation guide: schedule, scoring, replays, standings
 
 ## Manifest

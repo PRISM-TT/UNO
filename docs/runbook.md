@@ -1,3 +1,5 @@
+> Historical evaluator documentation. Official image events use [RUNNING.md](../RUNNING.md); its admission, scheduling, scoring and resource policies supersede this legacy path.
+
 # Organizer runbook: operate the event
 
 ## Pre-event release gate

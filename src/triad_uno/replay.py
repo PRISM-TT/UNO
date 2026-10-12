@@ -7,6 +7,8 @@ keep only entitled info: public history, hand counts, placements.
 
 from __future__ import annotations
 
+from .atomic import atomic_write_json
+
 import copy
 import json
 from typing import TYPE_CHECKING, cast
@@ -19,7 +21,7 @@ def save_replay(artifact_dir: Path, game_id: str, payload: dict[str, object]) ->
     """Write one replay payload as compact JSON and return its path."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
     p = artifact_dir / f"{game_id}.json"
-    p.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+    atomic_write_json(p, payload)
     return p
 
 

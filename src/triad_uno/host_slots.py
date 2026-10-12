@@ -1,14 +1,14 @@
-"""Unix file locks coordinate match/startup slots across worker processes."""
+"""OS file locks coordinate match/startup slots across worker processes."""
 
 from __future__ import annotations
 
-import fcntl
 import json
 import time
-from typing import TYPE_CHECKING, TextIO
+from pathlib import Path
+from typing import TextIO
 
-if TYPE_CHECKING:
-    from pathlib import Path
+from .file_locks import fcntl
+from .atomic import atomic_write_json
 
 
 class HostSlots:
@@ -18,17 +18,14 @@ class HostSlots:
         """Freeze a common profile while any dispatcher is using the pool."""
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
-        self._profile = (directory / "profile.json").open("a+", encoding="utf-8")
+        self._profile = (directory / "profile.lock").open("a+", encoding="utf-8")
         try:
             try:
                 fcntl.flock(self._profile, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 fcntl.flock(self._profile, fcntl.LOCK_SH)
             else:
-                self._profile.seek(0)
-                self._profile.truncate()
-                json.dump(profile, self._profile)
-                self._profile.flush()
+                atomic_write_json(directory / "profile.json", profile)
                 fcntl.flock(self._profile, fcntl.LOCK_SH)
             # Lock conversions need not be atomic. Recheck after acquiring
             # the shared lock, including when we initially created the pool.
@@ -38,8 +35,7 @@ class HostSlots:
             raise
 
     def _validate_profile(self, profile: dict[str, object]) -> None:
-        self._profile.seek(0)
-        if json.load(self._profile) != profile:
+        if json.loads((self.directory / "profile.json").read_text(encoding="utf-8")) != profile:
             msg = "active workers use a different host admission profile"
             raise ValueError(msg)
 
@@ -48,7 +44,9 @@ class HostSlots:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             for index in range(count):
-                slot = (self.directory / f"{kind}-{index}.lock").open("a", encoding="utf-8")
+                slot = (self.directory / f"{kind}-{index}.lock").open(
+                    "a", encoding="utf-8"
+                )
                 try:
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:

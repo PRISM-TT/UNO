@@ -202,7 +202,7 @@ class AdmissionController:
         self, kind: str, semaphore: threading.Semaphore, count: int, timeout: float | None
     ) -> bool:
         started = time.monotonic()
-        if not semaphore.acquire(timeout=timeout if timeout is not None else -1):
+        if not semaphore.acquire(timeout=timeout):
             return False
         if self._host_slots is None:
             return True

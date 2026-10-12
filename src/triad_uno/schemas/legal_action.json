@@ -4,13 +4,40 @@
   "title": "LegalAction",
   "description": "One request-scoped legal action. action_id (a0..) is valid only for the issuing request; a0 is the deterministic fallback.",
   "type": "object",
-  "required": ["action_id", "type"],
+  "required": [
+    "action_id",
+    "type"
+  ],
   "properties": {
-    "action_id": {"type": "string", "pattern": "^a[0-9]+$"},
-    "type": {"type": "string", "enum": ["play", "draw", "keep", "choose_color"]},
-    "card_ref": {"type": "string", "pattern": "^h[0-9]+$"},
-    "card": {"$ref": "card.json"},
-    "color": {"type": "string", "enum": ["red", "yellow", "green", "blue"]}
+    "action_id": {
+      "type": "string",
+      "pattern": "^a[0-9]+$"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "play",
+        "draw",
+        "keep",
+        "choose_color"
+      ]
+    },
+    "card_ref": {
+      "type": "string",
+      "pattern": "^h[0-9]+$"
+    },
+    "card": {
+      "$ref": "card.json"
+    },
+    "color": {
+      "type": "string",
+      "enum": [
+        "red",
+        "yellow",
+        "green",
+        "blue"
+      ]
+    }
   },
   "additionalProperties": false
 }

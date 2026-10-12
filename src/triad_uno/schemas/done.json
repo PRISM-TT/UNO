@@ -4,10 +4,18 @@
   "title": "Done",
   "description": "Agent -> organizer: acknowledgement of game_over.",
   "type": "object",
-  "required": ["type", "request_id"],
+  "required": [
+    "type",
+    "request_id"
+  ],
   "properties": {
-    "type": {"const": "done"},
-    "request_id": {"type": "string", "minLength": 1}
+    "type": {
+      "const": "done"
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    }
   },
   "additionalProperties": false
 }
