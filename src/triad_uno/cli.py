@@ -7,6 +7,7 @@ import os
 import shlex
 import statistics
 import sys
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,11 +17,12 @@ from . import evaluation as eval_mod
 from . import protocol
 from . import store as store_mod
 from .baselines import HeuristicAgent, RandomAgent
+from .concurrency import bounded_map
 from .engine import GameConfig, observe
 from .gpu import format_report, probe_gpu
 from .local_runner import run_protocol_game
 from .match_worker import MatchWorker, SeatSpec
-from .resources import MatchResources
+from .resources import AdmissionController, MatchResources
 from .scheduler import audit_schedule, generate_schedule
 from .server import create_app
 from .simulator import run_game
@@ -28,6 +30,8 @@ from .worker import main as worker_main
 
 if TYPE_CHECKING:
     from .agent_session import BaselineAgent
+    from .engine import GameState
+    from .match_worker import MatchResult
 
 MAX_SEAT = 3
 
@@ -52,10 +56,14 @@ def cmd_play(args: argparse.Namespace) -> int:
     """Play in-process baseline games and print per-seat win counts."""
     wins = [0, 0, 0, 0]
     draws = 0
-    for g in range(args.games):
+
+    def one(g: int) -> tuple[int, GameState]:
         seed = args.seed + g
         agents = _make_baselines(args.baselines, seed * 4)
         final, _, _ = run_game(seed, agents, GameConfig(max_turns=args.max_turns))
+        return seed, final
+
+    for seed, final in bounded_map(one, range(args.games), args.concurrency):
         if final.outcome and not final.outcome.is_draw:
             wins[final.outcome.placements[0]] += 1
         else:
@@ -179,6 +187,30 @@ def cmd_gpu_report(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _match_one(
+    args: argparse.Namespace,
+    cmd: list[str],
+    seats: list[int],
+    admission: AdmissionController,
+    g: int,
+) -> tuple[int, MatchResult | None, str | None]:
+    """Run one isolated CLI match and return an error without stopping other jobs."""
+    seed = args.seed + g * 100
+    specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=cmd) for s in seats}
+    agents = _make_baselines(args.baselines, seed * 4 + 999)
+    baselines = {i: agents[i] for i in range(4) if i not in seats}
+    worker = MatchWorker(resources=admission.resources, admission=admission, baselines=baselines)
+    try:
+        _, res = worker.run_match(
+            seed, specs, GameConfig(max_turns=args.max_turns), game_id=f"match-{seed}"
+        )
+    except Exception as exc:
+        return seed, None, str(exc)
+    else:
+        error = None if worker.healthy else admission.unhealthy_reason
+        return seed, res, error
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     """Run four-agent matches through the admission-controlled worker."""
     try:
@@ -193,26 +225,22 @@ def cmd_match(args: argparse.Namespace) -> int:
     if seats is None:
         return 2
     resources = MatchResources(decision_deadline_s=args.timeout, match_concurrency=args.concurrency)
+    admission = AdmissionController(
+        resources,
+        host_cpus=args.host_cpus,
+        host_ram_gib=args.host_ram_gib,
+        host_gpu_gib=args.host_gpu_gib,
+    )
+    error = admission.check_static(gpu=False)
+    if error:
+        raise ValueError(error)
     failures = 0
-    jobs = []
-    for g in range(args.games):
-        seed = args.seed + g * 100
-        specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=cmd) for s in seats}
-        baselines = {
-            i: _make_baselines(args.baselines, seed * 4 + 999)[i]
-            for i in range(4)
-            if i not in seats
-        }
-        jobs.append((seed, specs, baselines))
-    # Run through the admission-controlled worker (sequential by default).
-    for seed, specs, baselines in jobs:
-        worker = MatchWorker(resources=resources, baselines=baselines)
-        try:
-            _, res = worker.run_match(
-                seed, specs, GameConfig(max_turns=args.max_turns), game_id=f"match-{seed}"
-            )
-        except Exception as exc:
-            print(f"  game match-{seed}: WORKER ERROR {exc}")
+
+    for seed, res, error in bounded_map(
+        partial(_match_one, args, cmd, seats, admission), range(args.games), args.concurrency
+    ):
+        if res is None:
+            print(f"  game match-{seed}: WORKER ERROR {error}")
             failures += 1
             continue
         fb = sum(res.fallbacks.values())
@@ -223,8 +251,8 @@ def cmd_match(args: argparse.Namespace) -> int:
         )
         for f in res.faults[:5]:
             print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
-        if not worker.healthy:
-            print(f"  worker unhealthy: {worker.unhealthy_reason}")
+        if error:
+            print(f"  worker unhealthy: {error}")
             failures += 1
     if failures:
         print(f"MATCH FAILED ({failures} failing games)")
@@ -268,8 +296,30 @@ def cmd_server(args: argparse.Namespace) -> int:
 def cmd_worker(args: argparse.Namespace) -> int:
     """Run the queue worker for practice and evaluation games."""
     return worker_main(
-        args.db, args.artifacts, args.worker_id, args.eval_id, max_games=args.max_games
+        args.db,
+        args.artifacts,
+        args.worker_id,
+        args.eval_id,
+        max_games=args.max_games,
+        concurrency=args.concurrency,
+        host_cpus=args.host_cpus,
+        host_ram_gib=args.host_ram_gib,
+        host_gpu_gib=args.host_gpu_gib,
     )
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        msg = "must be positive"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _add_host_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--host-cpus", type=float, default=9.0)
+    parser.add_argument("--host-ram-gib", type=float, default=50.0)
+    parser.add_argument("--host-gpu-gib", type=float, default=48.0)
 
 
 def _add_game_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -278,6 +328,7 @@ def _add_game_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     p.add_argument("--games", type=int, default=5)
     p.add_argument("--baselines", choices=["heuristic", "random", "mix"], default="heuristic")
     p.add_argument("--max-turns", type=int, default=1000)
+    p.add_argument("--concurrency", type=_positive_int, default=1)
     p.set_defaults(func=cmd_play)
 
     v = sub.add_parser("validate-agent", help="validate an agent subprocess over the protocol")
@@ -317,7 +368,8 @@ def _add_game_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     m.add_argument("--timeout", type=float, default=5.0)
     m.add_argument("--baselines", choices=["heuristic", "random", "mix"], default="heuristic")
     m.add_argument("--max-turns", type=int, default=1000)
-    m.add_argument("--concurrency", type=int, default=1)
+    m.add_argument("--concurrency", type=_positive_int, default=1)
+    _add_host_options(m)
     m.set_defaults(func=cmd_match)
 
 
@@ -338,6 +390,13 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w.add_argument("--worker-id", default="worker-1")
     w.add_argument("--eval-id", default="final")
     w.add_argument("--max-games", type=int, default=None)
+    w.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=None,
+        help="active jobs (defaults to the frozen evaluation concurrency)",
+    )
+    _add_host_options(w)
     w.set_defaults(func=cmd_worker)
 
     sc = sub.add_parser("schedule", help="generate and audit an eval schedule")
@@ -364,7 +423,11 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Parse command-line arguments and dispatch to the selected command."""
     args = _build_parser().parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

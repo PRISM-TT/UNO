@@ -13,3 +13,4 @@ private-*.json
 leases.json
 *.key
 *.pem
+.mypy_cache/

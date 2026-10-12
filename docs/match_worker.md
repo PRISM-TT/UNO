@@ -68,7 +68,9 @@ separately; valid games count normally.
 
 ## 6. GPU on a shared A40 (no hard partitions)
 
-- Admission *accounts* 8 GiB per GPU agent (4 × 8 = 32 ≤ 48 GiB host).
+- Admission budgets at most 1 GiB per GPU agent (4 × 1 = 4 GiB per game).
+- This is an admission allowance, not a hard VRAM cap: Docker RAM limits do
+  not cap VRAM, and an agent may allocate more than its allowance.
 - Docker RAM limits do not cap VRAM — enforcement granularity is
   monitor-and-stop, not partition-and-guarantee.
 - `triad-uno gpu-report` probes `nvidia-smi` (per-process VRAM) then torch.

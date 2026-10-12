@@ -9,7 +9,10 @@ SOURCE = ROOT / "UNO" / "src" / "triad_uno"
 
 
 def sync(check=False):
-    targets = [ROOT / "unoSDK/src/uno_agent", ROOT / "unoEngine/src/uno_benchmark", ROOT / "uno-agent/src/uno_agent"]
+    targets = [ROOT / "unoSDK/src/uno_agent", ROOT / "unoEngine/src/uno_benchmark"]
+    personal_agent = ROOT / "uno-agent/src/uno_agent"
+    if personal_agent.exists():
+        targets.append(personal_agent)
     files = [SOURCE / "protocol.py", *sorted((SOURCE / "schemas").glob("*.json"))]
     for target in targets:
         hashes = {}

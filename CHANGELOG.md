@@ -76,7 +76,7 @@ repositories. No branch pushes, PRs, Docker runs or GPU workloads were performed
 | Canonical fallback / UNO-013 | Retained `a0` and fallback draw+keep, separately aggregated faults/fallbacks |
 | GPU template / UNO-014 | CUDA Dockerfile, GPU helper, packaged model, fail-fast self-test and guarded verification |
 | TS swap/version / UNO-015 | Non-destructive starter generator and corrected 22.18+ floor |
-| Vendor provenance / UNO-016 | Content hashes plus synchronization check; no nonexistent evaluator vendor is claimed |
+| Vendor provenance / UNO-016 | Protocol content hashes plus synchronization check; upstream bundled evaluator added during release integration is refreshed from the merged organizer commit |
 | Offline weights / UNO-017 | Build-time model packaging, fixed Torch example dependencies; full transitive locking remains participant release responsibility |
 | Container validation / UNO-018 | `triad_uno.image_check` for CPU; guarded hardware preflight for GPU |
 
@@ -140,3 +140,17 @@ gated 12-team test, resource semantics, remaining risks and artifact privacy.
   Scored games used one worker due to host RAM. See HARDWARE-VERIFICATION.md for
   standings, measurements, limitations and exact artifact paths. All 72
   event-runtime regressions passed after the telemetry fix.
+
+## PRISM-TT branch delivery and upstream integration
+
+- Integrated current organizer main and SDK/benchmark master branches into
+  separate `implementation/event-runtime` branches. Retained upstream legacy
+  parallel workers and local evaluator tooling alongside the official image-only
+  event entrypoint.
+- Resolved host-slot conflicts using cross-platform locks and atomic profile
+  writes, and retained both upstream cache ignores and private-artifact ignores.
+- Updated upstream bundled local evaluators and their hash/revision provenance
+  to the merged organizer. Their local match tools now accept configurable UNO
+  players and initial hands; UNO has no deck-count command-line option.
+- Vendor synchronization no longer requires the optional personal `uno-agent`
+  folder, so the three published repositories can be cloned independently.

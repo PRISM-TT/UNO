@@ -24,7 +24,7 @@ from . import scoring, store
 from .engine import RULESET_VERSION, GameConfig
 from .match_worker import MatchWorker, SeatSpec
 from .protocol import PROTOCOL_VERSION
-from .resources import MatchResources
+from .resources import RESOURCE_KEYS, AdmissionController, MatchResources, resource_settings
 from .submissions import _local_command, _materialize, safe_extract
 
 ENGINE_ID = "engine:triad-uno-v1"
@@ -33,18 +33,6 @@ _DEFAULT_LEASE_S = 300.0
 _LEASE_RENEW_MIN_S = 0.05
 _LEASE_RENEW_MAX_S = 30.0
 _RENEW_JOIN_TIMEOUT_S = 1.0
-_ALLOWED_RESOURCE_KEYS = frozenset(
-    {
-        "match_concurrency",
-        "cpu_per_agent",
-        "ram_per_agent_gib",
-        "gpu_mem_per_agent_gib",
-        "startup_deadline_s",
-        "decision_deadline_s",
-        "startup_concurrency",
-        "tmp_gib",
-    }
-)
 
 
 class Claim(TypedDict):
@@ -97,6 +85,7 @@ class RunOptions:
     backend: str = "auto"
     timeout: float | None = None
     max_turns: int | None = None
+    admission: AdmissionController | None = None
 
 
 def create_eval(
@@ -107,6 +96,7 @@ def create_eval(
     max_turns: int = 1000,
 ) -> dict[str, object]:
     """Create an evaluation manifest and its frozen game schedule."""
+    resource_settings(resources)
     try:
         frozen = json.loads(store.get_meta(conn, "frozen_entries", "{}"))
     except json.JSONDecodeError:
@@ -311,32 +301,51 @@ def fail_attempt(
     infra=True -> attempt invalid, game requeues. infra=False -> recorded.
     """
     status = "infra-failed" if infra else "failed"
-    conn.execute(
-        "UPDATE attempts SET status=?, result=? WHERE game_id=? AND attempt_no=?",
-        (status, store.dumps({"error": error}), game_id, attempt_no),
-    )
-    if infra:
-        # Requeue: orphan execution already cleaned by the worker's finally.
-        conn.execute("UPDATE scheduled_games SET status='scheduled' WHERE id=?", (game_id,))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        changed = conn.execute(
+            "UPDATE attempts SET status=?, result=? WHERE game_id=? AND attempt_no=? "
+            "AND status='running'",
+            (status, store.dumps({"error": error}), game_id, attempt_no),
+        ).rowcount
+        if infra and changed:
+            conn.execute(
+                "UPDATE scheduled_games SET status='scheduled' WHERE id=? "
+                "AND status='running' AND NOT EXISTS (SELECT 1 FROM results WHERE game_id=?) "
+                "AND NOT EXISTS (SELECT 1 FROM attempts WHERE game_id=? AND status='running')",
+                (game_id, game_id, game_id),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def expire_leases(conn: sqlite3.Connection) -> int:
-    """Mark expired running attempts interrupted and requeue their games."""
-    now = store.now()
-    rows = conn.execute(
-        "SELECT game_id, attempt_no FROM attempts WHERE status='running' AND lease_expires <= ?",
-        (now,),
-    ).fetchall()
-    for r in rows:
-        conn.execute(
-            "UPDATE attempts SET status='interrupted' WHERE game_id=? AND attempt_no=?",
-            (r["game_id"], r["attempt_no"]),
-        )
-        conn.execute(
-            "UPDATE scheduled_games SET status='scheduled' WHERE id=? AND status='running'",
-            (r["game_id"],),
-        )
-    return len(rows)
+    """Requeue expired attempts atomically against concurrent heartbeats."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT game_id, attempt_no FROM attempts "
+            "WHERE status='running' AND lease_expires <= ?",
+            (store.now(),),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "UPDATE attempts SET status='interrupted' WHERE game_id=? AND attempt_no=?",
+                (r["game_id"], r["attempt_no"]),
+            )
+            conn.execute(
+                "UPDATE scheduled_games SET status='scheduled' WHERE id=? AND status='running' "
+                "AND NOT EXISTS (SELECT 1 FROM results WHERE game_id=?) "
+                "AND NOT EXISTS (SELECT 1 FROM attempts WHERE game_id=? AND status='running')",
+                (r["game_id"], r["game_id"], r["game_id"]),
+            )
+        conn.execute("COMMIT")
+        return len(rows)
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def quarantine_game(conn: sqlite3.Connection, game_id: str, reason: str) -> None:
@@ -444,15 +453,16 @@ def execute_claimed(
     accepted = False
     try:
         specs = _build_specs(conn, seats, eval_id, run.backend, local_contexts)
+        renewal_conn = store.independent_connection(conn)
     except Exception as exc:
         fail_attempt(conn, claim["game_id"], claim["attempt_no"], str(exc), infra=True)
         _cleanup_contexts(local_contexts)
         raise
-    worker = MatchWorker(resources=resources)
+    worker = MatchWorker(resources=resources, admission=run.admission)
     stop_renew = threading.Event()
     lease_lost = threading.Event()
     renewer = threading.Thread(
-        target=_renew_loop, args=(conn, claim, stop_renew, lease_lost), daemon=True
+        target=_renew_loop, args=(renewal_conn, claim, stop_renew, lease_lost), daemon=True
     )
     renewer.start()
     try:
@@ -533,7 +543,7 @@ def _resolve_run_settings(
     )
     run_max_turns = max_turns if max_turns is not None else int(eval_config.get("max_turns", 1000))
     resource_values = eval_config.get("resources", {})
-    resource_kwargs = {k: v for k, v in resource_values.items() if k in _ALLOWED_RESOURCE_KEYS}
+    resource_kwargs = {k: v for k, v in resource_values.items() if k in RESOURCE_KEYS}
     resource_kwargs["decision_deadline_s"] = run_timeout
     return MatchResources(**resource_kwargs), run_max_turns
 
@@ -592,12 +602,21 @@ def _renew_loop(
 ) -> None:
     lease_s = float(claim.get("lease_s", _DEFAULT_LEASE_S))
     interval = max(_LEASE_RENEW_MIN_S, min(_LEASE_RENEW_MAX_S, lease_s / 3.0))
-    while not stop_renew.wait(interval):
-        if not renew_lease(
-            conn, claim["game_id"], claim["attempt_no"], claim.get("worker_id", ""), lease_s=lease_s
-        ):
-            lease_lost.set()
-            return
+    try:
+        while not stop_renew.wait(interval):
+            if not renew_lease(
+                conn,
+                claim["game_id"],
+                claim["attempt_no"],
+                claim.get("worker_id", ""),
+                lease_s=lease_s,
+            ):
+                lease_lost.set()
+                return
+    except sqlite3.Error:
+        lease_lost.set()
+    finally:
+        conn.close()
 
 
 def _raise_if_lease_lost(lease_lost: threading.Event) -> None:

@@ -11,6 +11,19 @@ actions. Participant messages remain UNO protocol 1.0 (`action_id: "a0"`, etc.).
 Commands below run in the outer UNO directory containing `UNO`, `unoSDK`,
 `unoEngine`, and `uno-agent`. Python 3.11+ is required. PowerShell:
 
+The published branches are `implementation/event-runtime` in PRISM-TT/UNO,
+PRISM-TT/unoSDK and PRISM-TT/unoEngine. Clone them into one workspace as sibling
+directories:
+
+```powershell
+git clone --branch implementation/event-runtime https://github.com/PRISM-TT/UNO.git UNO
+git clone --branch implementation/event-runtime https://github.com/PRISM-TT/unoSDK.git unoSDK
+git clone --branch implementation/event-runtime https://github.com/PRISM-TT/unoEngine.git unoEngine
+```
+
+`uno-agent` is an optional local personal-agent folder, not a fourth published
+repository. Its image-build example applies only when that folder is present.
+
 ```powershell
 Set-Location 'C:\Users\Kishlaya\Desktop\PRISM\TECH TATVA\UNO'
 $env:PYTHONPATH = (Join-Path $PWD 'UNO/src')
