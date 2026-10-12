@@ -73,9 +73,17 @@ def test_parallel_evaluation_real_agents_deduped_and_max_games(
         conn: sqlite3.Connection, eval_id: str, worker_id: str, lease_s: float = 300.0
     ) -> evaluation.Claim | None:
         del lease_s
-        return original_claim(conn, eval_id, worker_id, lease_s=0.15)
+        # Allow OS/SQLite scheduling jitter while still forcing actual renewal.
+        return original_claim(conn, eval_id, worker_id, lease_s=1.0)
 
     monkeypatch.setattr(evaluation, "claim_game", short_claim)
+    original_specs = evaluation._build_specs
+
+    def slow_specs(*args, **kwargs):
+        time.sleep(1.2)  # Setup itself exceeds the lease and needs renewal.
+        return original_specs(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "_build_specs", slow_specs)
     original = MatchWorker._run_match  # noqa: SLF001 - observe the actual admitted execution
     active = peak = 0
     lock = threading.Lock()
@@ -94,7 +102,7 @@ def test_parallel_evaluation_real_agents_deduped_and_max_games(
             peak = max(peak, active)
         try:
             barrier.wait(timeout=10)
-            time.sleep(0.3)  # longer than the lease: renewal must keep the attempt alive
+            time.sleep(1.2)  # longer than the lease: renewal must keep the attempt alive
             return original(self, seed, specs, config, game_id, chaos_kill)
         finally:
             with lock:
@@ -117,7 +125,7 @@ def test_parallel_evaluation_real_agents_deduped_and_max_games(
 
 def test_admission_counts_all_games_and_skips_gpu_for_cpu() -> None:
     """Two CPU matches fit the host; two full GPU matches do not."""
-    admission = AdmissionController(MatchResources(match_concurrency=2))
+    admission = AdmissionController(MatchResources(match_concurrency=2), host_gpu_gib=4.0)
     assert admission.check_static(gpu=False) is None
     gpu_error = admission.check_static(gpu=True)
     assert gpu_error is not None
@@ -128,6 +136,27 @@ def test_admission_counts_all_games_and_skips_gpu_for_cpu() -> None:
     assert "CPUs" in cpu_error
     with pytest.raises(ValueError, match="positive"):
         MatchResources(match_concurrency=0)
+
+
+def test_startup_admission_waits_when_no_deadline() -> None:
+    admission = AdmissionController(MatchResources())
+    assert admission.acquire_startup()
+    acquired = threading.Event()
+
+    def waiter():
+        assert admission.acquire_startup()
+        acquired.set()
+        admission.release_startup()
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    try:
+        assert not acquired.wait(0.05)
+    finally:
+        admission.release_startup()
+        thread.join(timeout=5)
+    assert acquired.is_set()
+    assert not thread.is_alive()
 
 
 def test_host_slots_are_shared_and_released_after_process_death(tmp_path: Path) -> None:

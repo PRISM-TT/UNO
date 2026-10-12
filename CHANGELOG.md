@@ -157,3 +157,14 @@ gated 12-team test, resource semantics, remaining risks and artifact privacy.
   blank lines from two new runtime modules for clean release diffs.
 - Vendor synchronization no longer requires the optional personal `uno-agent`
   folder, so the three published repositories can be cloned independently.
+- Fixed two upstream legacy-worker integration issues: deadline-free startup
+  admission now waits rather than returning immediately, and attempt renewal
+  starts before submission preparation. The threaded regression explicitly
+  covers preparation and execution longer than a lease, with a one-second
+  lease to allow Windows/SQLite scheduling jitter. Its GPU accounting check
+  uses explicit host capacity rather than depending on an outdated allowance.
+- Pre-push checks: SDK 21 passed/1 Windows skip; benchmark 72 passed. Organizer
+  regression passed 127 checks initially, then all eight affected threaded
+  checks passed after fixes. Snapshot hashes, provenance, synchronization and
+  whitespace checks passed. Legacy portal integration and the previously passed
+  soak checks were excluded from this release regression run.

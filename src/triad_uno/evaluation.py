@@ -452,13 +452,11 @@ def execute_claimed(
     local_contexts: list[Path] = []
     accepted = False
     try:
-        specs = _build_specs(conn, seats, eval_id, run.backend, local_contexts)
         renewal_conn = store.independent_connection(conn)
     except Exception as exc:
         fail_attempt(conn, claim["game_id"], claim["attempt_no"], str(exc), infra=True)
         _cleanup_contexts(local_contexts)
         raise
-    worker = MatchWorker(resources=resources, admission=run.admission)
     stop_renew = threading.Event()
     lease_lost = threading.Event()
     renewer = threading.Thread(
@@ -466,6 +464,9 @@ def execute_claimed(
     )
     renewer.start()
     try:
+        # Submission extraction and setup are part of the leased attempt.
+        specs = _build_specs(conn, seats, eval_id, run.backend, local_contexts)
+        worker = MatchWorker(resources=resources, admission=run.admission)
         # In-process fast path is NOT used here: official games always go
         # through the protocol worker (subprocess seats), even in dev.
         state, res = worker.run_match(
