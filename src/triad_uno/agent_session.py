@@ -263,7 +263,7 @@ class ProcSession:
         """Start the process and run the initialize handshake."""
         self._gen += 1
         self._cleanup_locked()
-        if self.proc is not None:
+        if self.proc is not None or self._cleanup_error is not None:
             return KEEP, self._cleanup_error or "previous process did not exit"
         self._lines = queue.Queue(maxsize=MAX_QUEUED_LINES)
         self._output_overflow = False
@@ -280,6 +280,20 @@ class ProcSession:
             raise AssertionError(msg)
         self._start_io_threads(stdout, stderr)
         return self._initialize_handshake(request_id, max_turns, timeout, deadline, config)
+
+    def begin_game(
+        self, game_id: str, seat: int, request_id: str, max_turns: int, timeout: float
+    ) -> tuple[object, str | None]:
+        """Reinitialize a healthy execution without discarding loaded weights."""
+        self.game_id = game_id
+        self.seat = seat
+        self._stderr_buf.clear()
+        if not self.alive or self.proc is None or self.proc.poll() is not None:
+            self.kill()
+            return KEEP, self._cleanup_error or "process exited"
+        # Keep the same reader queue: unsolicited/stale replies must be rejected,
+        # never silently discarded when entering the next game.
+        return self._initialize_handshake(request_id, max_turns, timeout, None)
 
     def request_act(
         self,
@@ -581,7 +595,7 @@ class ProcSession:
                 timeout=5,
                 check=False,
             )
-            if completed.returncode not in (0, 1):
+            if completed.returncode and b"No such container" not in completed.stderr:
                 self._cleanup_error = self._cleanup_error or "docker container cleanup failed"
         except (OSError, subprocess.SubprocessError):
             self._cleanup_error = self._cleanup_error or "docker container cleanup failed"

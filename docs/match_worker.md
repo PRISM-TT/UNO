@@ -14,7 +14,9 @@ GPU monitor: `src/triad_uno/gpu.py`. Dev precursor: `src/triad_uno/local_runner.
 4. Sequential handshakes (`initialize` → `ready`) to bound model-load spikes.
 5. Trusted engine state; dispatch each decision to the acting seat only.
 6. Validate or fallback (`a0`), record, checkpoint on valid responses only.
-7. Commit result, `game_over` → `done`, destroy containers + reservations.
+7. Commit result and send `game_over` → `done`. Batch workers retain healthy
+   sessions and reservations for the next initialize; close them at batch end.
+   See [process reuse](process-reuse.md).
 
 Fresh execution per seat per game, kept alive across that game's decisions
 so weights load once. No persistence or learning across games.

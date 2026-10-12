@@ -311,7 +311,7 @@ def test_runtime_change_rejected_before_preflight(tmp_path):
     plan = {"identity":{"changed":True}, "images":{}, "games":[]}
     atomic_write_json(output / "private-plan.json", plan)
     atomic_write_json(output / "plan-digest.json", {"sha256":digest(plan)})
-    with patch.object(event, "inspect_image", return_value=ImageSubmission(IMAGE,"id",req())), patch.object(event.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"{}")), patch.object(event,"preflight") as preflight:
+    with patch.object(event.platform, "platform", return_value="test-platform"), patch.object(event, "inspect_image", return_value=ImageSubmission(IMAGE,"id",req())), patch.object(event.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"{}")), patch.object(event,"preflight") as preflight:
         with pytest.raises(ValueError, match="resume rejected"):
             event.run_event(manifest, output)
         preflight.assert_not_called()
@@ -328,7 +328,7 @@ def test_accept_and_resume_without_reexecution(tmp_path):
         while state.outcome is None:
             engine.step(state, engine.fallback_action(state))
         return RunnerResult(state, {0:0,1:0}, [], {0:[],1:[]}, [], {}, {})
-    with patch.object(event,"inspect_image",return_value=ImageSubmission(IMAGE,"id",req())), patch.object(event.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"{}")), patch.object(event,"preflight",return_value={"passed":True}), patch.object(event,"run_match",side_effect=fake_match) as match:
+    with patch.object(event.platform, "platform", return_value="test-platform"), patch.object(event,"inspect_image",return_value=ImageSubmission(IMAGE,"id",req())), patch.object(event.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"{}")), patch.object(event,"preflight",return_value={"passed":True}), patch.object(event,"run_match",side_effect=fake_match) as match:
         output = tmp_path / "run"
         first = event.run_event(manifest, output)
         assert match.call_count == 1

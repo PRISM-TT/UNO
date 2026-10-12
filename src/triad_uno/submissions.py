@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any
 from . import store
 from .baselines import HeuristicAgent
 from .engine import GameConfig
-from .local_runner import run_protocol_game
 from .match_worker import MatchResult, MatchWorker, SeatSpec
 from .resources import MatchResources
 
@@ -381,15 +380,19 @@ def _docker_runner(image: str, ep: list[str], version_id: int, *, gpu: bool) -> 
 
     def run_games(_cmd: Sequence[str], n: int, **_kw: object) -> list[MatchResult | JsonDict]:
         outs: list[MatchResult | JsonDict] = []
-        for i in range(n):
-            seed = 9000 + i
-            baselines = {s: HeuristicAgent(seed + s) for s in (1, 2, 3)}
-            specs = {0: SeatSpec(seat=0, backend="docker", image=image, entrypoint=ep, gpu=gpu)}
-            worker = MatchWorker(
-                resources=MatchResources(decision_deadline_s=5.0), baselines=baselines
-            )
-            _, result = worker.run_match(seed, specs, GameConfig(), game_id=f"val-{version_id}-{i}")
-            outs.append(result)
+        worker = MatchWorker(resources=MatchResources(decision_deadline_s=5.0), persistent=True)
+        try:
+            for i in range(n):
+                seed = 9000 + i
+                baselines = {s: HeuristicAgent(seed + s) for s in (1, 2, 3)}
+                specs = {0: SeatSpec(seat=0, backend="docker", image=image, entrypoint=ep, gpu=gpu)}
+                worker.baselines = baselines
+                _, result = worker.run_match(
+                    seed, specs, GameConfig(), game_id=f"val-{version_id}-{i}"
+                )
+                outs.append(result)
+        finally:
+            worker.close()
         return outs
 
     return run_games
@@ -400,23 +403,26 @@ def _local_runner(context: Path, version_id: int, clean_env: dict[str, str]) -> 
 
     def run_games(cmd: Sequence[str], n: int, **_kw: object) -> list[MatchResult | JsonDict]:
         outs: list[MatchResult | JsonDict] = []
-        for i in range(n):
-            seed = 9000 + i
-            baselines = {s: HeuristicAgent(seed + s) for s in (1, 2, 3)}
-            # Manifest paths are resolved inside the extracted context;
-            # absolute interpreter paths remain allowed.
-            local_cmd = _local_command(list(cmd), context)
-            _, info = run_protocol_game(
-                seed,
-                {0: local_cmd},
-                baselines,
-                GameConfig(),
-                timeout=5.0,
-                game_id=f"val-{version_id}-{i}",
-                cwd=context,
+        worker = MatchWorker(resources=MatchResources(decision_deadline_s=5.0), persistent=True)
+        specs = {
+            0: SeatSpec(
+                seat=0,
+                backend="subprocess",
+                cmd=_local_command(list(cmd), context),
+                cwd=str(context),
                 env=clean_env,
             )
-            outs.append(info)
+        }
+        try:
+            for i in range(n):
+                seed = 9000 + i
+                worker.baselines = {s: HeuristicAgent(seed + s) for s in (1, 2, 3)}
+                _, result = worker.run_match(
+                    seed, specs, GameConfig(), game_id=f"val-{version_id}-{i}"
+                )
+                outs.append(result)
+        finally:
+            worker.close()
         return outs
 
     return run_games

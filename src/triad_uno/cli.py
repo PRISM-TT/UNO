@@ -21,7 +21,7 @@ from .concurrency import bounded_map
 from .engine import GameConfig, observe
 from .gpu import format_report, probe_gpu
 from .local_runner import run_protocol_game
-from .match_worker import MatchWorker, SeatSpec
+from .match_worker import MatchWorkerPool, SeatSpec
 from .resources import AdmissionController, MatchResources
 from .scheduler import audit_schedule, generate_schedule
 from .server import create_app
@@ -187,11 +187,12 @@ def cmd_gpu_report(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _match_one(
+def _match_one(  # noqa: PLR0913, PLR0917 - bound CLI settings and lane pool
     args: argparse.Namespace,
     cmd: list[str],
     seats: list[int],
     admission: AdmissionController,
+    warm: MatchWorkerPool,
     g: int,
 ) -> tuple[int, MatchResult | None, str | None]:
     """Run one isolated CLI match and return an error without stopping other jobs."""
@@ -199,7 +200,7 @@ def _match_one(
     specs = {s: SeatSpec(seat=s, backend="subprocess", cmd=cmd) for s in seats}
     agents = _make_baselines(args.baselines, seed * 4 + 999)
     baselines = {i: agents[i] for i in range(4) if i not in seats}
-    worker = MatchWorker(resources=admission.resources, admission=admission, baselines=baselines)
+    worker = warm.get(admission.resources, admission, baselines)
     try:
         _, res = worker.run_match(
             seed, specs, GameConfig(max_turns=args.max_turns), game_id=f"match-{seed}"
@@ -236,24 +237,30 @@ def cmd_match(args: argparse.Namespace) -> int:
         raise ValueError(error)
     failures = 0
 
-    for seed, res, error in bounded_map(
-        partial(_match_one, args, cmd, seats, admission), range(args.games), args.concurrency
-    ):
-        if res is None:
-            print(f"  game match-{seed}: WORKER ERROR {error}")
-            failures += 1
-            continue
-        fb = sum(res.fallbacks.values())
-        print(
-            f"  game match-{seed}: OK outcome={res.outcome} turns={res.turns} "
-            f"fallbacks={fb} restarts={sum(res.restarts.values())} "
-            f"backends={res.backend}"
-        )
-        for f in res.faults[:5]:
-            print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
-        if error:
-            print(f"  worker unhealthy: {error}")
-            failures += 1
+    warm = MatchWorkerPool()
+    try:
+        for seed, res, error in bounded_map(
+            partial(_match_one, args, cmd, seats, admission, warm),
+            range(args.games),
+            args.concurrency,
+        ):
+            if res is None:
+                print(f"  game match-{seed}: WORKER ERROR {error}")
+                failures += 1
+                continue
+            fb = sum(res.fallbacks.values())
+            print(
+                f"  game match-{seed}: OK outcome={res.outcome} turns={res.turns} "
+                f"fallbacks={fb} restarts={sum(res.restarts.values())} "
+                f"backends={res.backend}"
+            )
+            for f in res.faults[:5]:
+                print(f"    fault seat={f['seat']} stage={f['stage']}: {f['error']}")
+            if error:
+                print(f"  worker unhealthy: {error}")
+                failures += 1
+    finally:
+        warm.close()
     if failures:
         print(f"MATCH FAILED ({failures} failing games)")
         return 1

@@ -22,7 +22,7 @@ from . import replay as replay_mod
 from . import scheduler as sched_mod
 from . import scoring, store
 from .engine import RULESET_VERSION, GameConfig
-from .match_worker import MatchWorker, SeatSpec
+from .match_worker import MatchWorker, MatchWorkerPool, SeatSpec
 from .protocol import PROTOCOL_VERSION
 from .resources import RESOURCE_KEYS, AdmissionController, MatchResources, resource_settings
 from .submissions import _local_command, _materialize, safe_extract
@@ -86,6 +86,7 @@ class RunOptions:
     timeout: float | None = None
     max_turns: int | None = None
     admission: AdmissionController | None = None
+    sessions: MatchWorkerPool | None = None
 
 
 def create_eval(
@@ -457,6 +458,7 @@ def execute_claimed(
         fail_attempt(conn, claim["game_id"], claim["attempt_no"], str(exc), infra=True)
         _cleanup_contexts(local_contexts)
         raise
+    worker: MatchWorker | None = None
     stop_renew = threading.Event()
     lease_lost = threading.Event()
     renewer = threading.Thread(
@@ -466,7 +468,11 @@ def execute_claimed(
     try:
         # Submission extraction and setup are part of the leased attempt.
         specs = _build_specs(conn, seats, eval_id, run.backend, local_contexts)
-        worker = MatchWorker(resources=resources, admission=run.admission)
+        worker = (
+            run.sessions.get(resources, run.admission)
+            if run.sessions is not None and run.admission is not None
+            else MatchWorker(resources=resources, admission=run.admission)
+        )
         # In-process fast path is NOT used here: official games always go
         # through the protocol worker (subprocess seats), even in dev.
         state, res = worker.run_match(
@@ -522,6 +528,8 @@ def execute_claimed(
     finally:
         stop_renew.set()
         renewer.join(timeout=_RENEW_JOIN_TIMEOUT_S)
+        if local_contexts and worker is not None:
+            worker.close()
         _cleanup_contexts(local_contexts)
     result: dict[str, object] = {"ok": ok, "duplicate": not ok, "outcome": res.outcome}
     if accepted and replay_error is not None:

@@ -19,7 +19,7 @@ from . import replay as replay_mod
 from . import store
 from .baselines import HeuristicAgent, RandomAgent
 from .engine import GameConfig
-from .match_worker import MatchWorker, SeatSpec
+from .match_worker import MatchWorkerPool, SeatSpec
 from .resources import AdmissionController, MatchResources
 from .submissions import _local_command, _materialize, safe_extract
 
@@ -165,12 +165,14 @@ def run_practice_job(
     job: dict[str, Any],
     artifact_dir: Path,
     admission: AdmissionController | None = None,
+    sessions: MatchWorkerPool | None = None,
 ) -> dict[str, Any]:
     """Run one leased practice job and persist its summary result."""
     cfg = json.loads(job["config"])
     games = int(cfg.get("games", 20))
     kind = cfg.get("baselines", "heuristic")
     local_contexts: list[Path] = []
+    warm = sessions or MatchWorkerPool()
     try:
         spec = _resolve_spec(conn, job["team_id"], local_contexts)
         if spec is None:
@@ -180,21 +182,32 @@ def run_practice_job(
                 (store.dumps(result), job["id"]),
             )
             return result
-        return _run_practice_games(conn, job, artifact_dir, spec, (games, kind, admission))
+        return _run_practice_games(conn, job, artifact_dir, spec, (games, kind, admission), warm)
     finally:
+        if sessions is None:
+            warm.close()
+        elif local_contexts:
+            warm.close_current()
         for context in local_contexts:
             shutil.rmtree(context, ignore_errors=True)
 
 
-def _run_practice_games(
+def _run_practice_games(  # noqa: PLR0913, PLR0917 - leased practice execution inputs
     conn: sqlite3.Connection,
     job: dict[str, Any],
     artifact_dir: Path,
     spec: SeatSpec,
     practice_config: tuple[int, str, AdmissionController | None],
+    sessions: MatchWorkerPool,
 ) -> dict[str, Any]:
     """Run practice games after the validated seat runtime is resolved."""
     games, kind, admission = practice_config
+    resources = (
+        replace(admission.resources, decision_deadline_s=5.0, startup_deadline_s=30.0)
+        if admission
+        else MatchResources(decision_deadline_s=5.0, startup_deadline_s=30.0)
+    )
+    admission = admission or AdmissionController(resources)
     wins = draws = fallbacks = faults = 0
     lat_all: list[float] = []
     placements_count = [0, 0, 0, 0]
@@ -228,13 +241,7 @@ def _run_practice_games(
             baselines = {s: RandomAgent(seed + s) for s in range(4) if s != seat}
         else:
             baselines = {s: HeuristicAgent(seed + s) for s in range(4) if s != seat}
-        worker = MatchWorker(
-            resources=replace(admission.resources, decision_deadline_s=5.0, startup_deadline_s=30.0)
-            if admission
-            else MatchResources(decision_deadline_s=5.0, startup_deadline_s=30.0),
-            admission=admission,
-            baselines=baselines,
-        )
+        worker = sessions.get(resources, admission, baselines)
         _, res = worker.run_match(seed, specs, GameConfig(), game_id=f"{job['id']}-g{i}")
         outcome = res.outcome
         if outcome.get("is_draw"):

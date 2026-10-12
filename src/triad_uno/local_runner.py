@@ -132,39 +132,43 @@ def run_protocol_game(
         """Select a baseline action; baselines never count as fallbacks here."""
         return _baseline_action_id(game_state, seat, baseline_map[seat]), False
 
-    run_initial_handshakes(set(agent_cmds), ensure_spawn, stats)
+    try:
+        run_initial_handshakes(set(agent_cmds), ensure_spawn, stats)
 
-    drive_ctx = DriveContext(
-        game_id=game_id,
-        protocol_seats=set(agent_cmds),
-        sessions=procs,
-        stats=stats,
-        decision_timeout=timeout,
-        ensure_spawn=ensure_spawn,
-        baseline_fn=baseline_fn,
-        chaos_kill=chaos,
-        step_guard=100_000,
-        guard_message="protocol runner step guard tripped",
-    )
-    drive_game(state, drive_ctx)
+        drive_ctx = DriveContext(
+            game_id=game_id,
+            protocol_seats=set(agent_cmds),
+            sessions=procs,
+            stats=stats,
+            decision_timeout=timeout,
+            ensure_spawn=ensure_spawn,
+            baseline_fn=baseline_fn,
+            chaos_kill=chaos,
+            step_guard=100_000,
+            guard_message="protocol runner step guard tripped",
+        )
+        drive_game(state, drive_ctx)
 
-    outcome = build_outcome(state)
-    for seat, proc in procs.items():
-        if proc.alive:
-            proc.notify_game_over(
-                outcome, engine.observe(state, seat), stats.next_rid(game_id), game_id
-            )
+        outcome = build_outcome(state)
+        for seat, proc in procs.items():
+            if proc.alive:
+                proc.notify_game_over(
+                    outcome, engine.observe(state, seat), stats.next_rid(game_id), game_id
+                )
+                proc.kill()
+        info = {
+            "game_id": game_id,
+            "outcome": outcome,
+            "turns": state.turn_count,
+            "fallbacks": stats.fallbacks,
+            "restarts": stats.restarts,
+            "faults": stats.faults,
+            "latencies": stats.latencies,
+            "decisions": stats.decisions,
+            "checkpoints": {s: stats.checkpoints.get(s) for s in agent_cmds},
+            "stderrs": {s: (procs[s].stderr_text if s in procs else "") for s in agent_cmds},
+        }
+        return state, info
+    finally:
+        for proc in procs.values():
             proc.kill()
-    info = {
-        "game_id": game_id,
-        "outcome": outcome,
-        "turns": state.turn_count,
-        "fallbacks": stats.fallbacks,
-        "restarts": stats.restarts,
-        "faults": stats.faults,
-        "latencies": stats.latencies,
-        "decisions": stats.decisions,
-        "checkpoints": {s: stats.checkpoints.get(s) for s in agent_cmds},
-        "stderrs": {s: (procs[s].stderr_text if s in procs else "") for s in agent_cmds},
-    }
-    return state, info

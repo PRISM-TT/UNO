@@ -77,11 +77,17 @@ def test_parallel_evaluation_real_agents_deduped_and_max_games(
         return original_claim(conn, eval_id, worker_id, lease_s=1.0)
 
     monkeypatch.setattr(evaluation, "claim_game", short_claim)
-    original_specs = evaluation._build_specs
+    original_specs = evaluation._build_specs  # noqa: SLF001 - observe leased setup
 
-    def slow_specs(*args, **kwargs):
+    def slow_specs(
+        conn: sqlite3.Connection,
+        seats: list[str],
+        eval_id: str,
+        backend: str,
+        local_contexts: list[Path],
+    ) -> dict[int, SeatSpec]:
         time.sleep(1.2)  # Setup itself exceeds the lease and needs renewal.
-        return original_specs(*args, **kwargs)
+        return original_specs(conn, seats, eval_id, backend, local_contexts)
 
     monkeypatch.setattr(evaluation, "_build_specs", slow_specs)
     original = MatchWorker._run_match  # noqa: SLF001 - observe the actual admitted execution
@@ -139,11 +145,12 @@ def test_admission_counts_all_games_and_skips_gpu_for_cpu() -> None:
 
 
 def test_startup_admission_waits_when_no_deadline() -> None:
+    """A startup without a deadline waits for its occupied admission slot."""
     admission = AdmissionController(MatchResources())
     assert admission.acquire_startup()
     acquired = threading.Event()
 
-    def waiter():
+    def waiter() -> None:
         assert admission.acquire_startup()
         acquired.set()
         admission.release_startup()
@@ -261,3 +268,45 @@ def test_portal_freezes_parallel_resources_and_rejects_invalid_settings(
         assert invalid.status_code == 400
     assert conn.execute("SELECT 1 FROM eval_manifests WHERE id='invalid'").fetchone() is None
     conn.close()
+
+
+def test_failed_submission_preparation_preserves_error_and_cleans_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setup failures before worker creation must clean and requeue the attempt."""
+    conn = store.connect(tmp_path / "prepare-failure.db")
+    context = tmp_path / "partial-submission"
+
+    def fail_specs(
+        _conn: sqlite3.Connection,
+        _seats: list[str],
+        _eval_id: str,
+        _backend: str,
+        contexts: list[Path],
+    ) -> dict[int, SeatSpec]:
+        context.mkdir()
+        contexts.append(context)
+        msg = "submission preparation failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(evaluation, "_build_specs", fail_specs)
+    try:
+        evaluation.create_eval(
+            conn, "e", evaluation.ScheduleSpec(["a", "b", "c", "d"], 4, 7), {}
+        )
+        claim = evaluation.claim_game(conn, "e", "w")
+        assert claim is not None
+        with pytest.raises(RuntimeError, match="submission preparation failed"):
+            evaluation.execute_claimed(conn, claim, "e", tmp_path / "replays")
+        assert not context.exists()
+        attempt = conn.execute(
+            "SELECT status FROM attempts WHERE game_id=? AND attempt_no=?",
+            (claim["game_id"], claim["attempt_no"]),
+        ).fetchone()
+        assert attempt["status"] == "infra-failed"
+        game = conn.execute(
+            "SELECT status FROM scheduled_games WHERE id=?", (claim["game_id"],)
+        ).fetchone()
+        assert game["status"] == "scheduled"
+    finally:
+        conn.close()

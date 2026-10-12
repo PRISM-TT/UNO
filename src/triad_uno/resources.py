@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 from .host_slots import HostSlots
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
 # In-container tmpfs mount target; assembled to avoid a bare host temp path.
@@ -183,6 +183,26 @@ class AdmissionController:
     def acquire_match(self, timeout: float | None = None) -> bool:
         """Acquire a match slot, blocking up to timeout seconds (or forever)."""
         return self._acquire("match", self._match_sem, self.resources.match_concurrency, timeout)
+
+    def reserve_match(self) -> Callable[[], None]:
+        """Reserve a warm execution slot; return a thread-independent release."""
+        self.acquire_match()
+        slot = None
+        if self._host_slots is not None:
+            slot = self._held.match
+            del self._held.match
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            if slot is not None:
+                slot.close()
+            self._match_sem.release()
+
+        return release
 
     def release_match(self) -> None:
         """Release a previously acquired match slot."""

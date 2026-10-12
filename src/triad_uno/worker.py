@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 from . import evaluation as eval_mod
 from . import practice as practice_mod
 from . import store
+from .match_worker import MatchWorkerPool
 from .resources import AdmissionController, MatchResources, resource_settings
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ class _Runtime:
     artifacts: Path
     eval_id: str
     admission: AdmissionController
+    sessions: MatchWorkerPool = field(default_factory=MatchWorkerPool)
 
     def execute(self, kind: str, job: Mapping[str, Any]) -> JobResult:
         """Execute one job with its own DB connection and lease heartbeat."""
@@ -83,7 +85,7 @@ class _Runtime:
                 )
                 heartbeat.start()
                 out = practice_mod.run_practice_job(
-                    conn, dict(job), self.artifacts / "practice", self.admission
+                    conn, dict(job), self.artifacts / "practice", self.admission, self.sessions
                 )
             else:
                 out = eval_mod.execute_claimed(
@@ -91,7 +93,7 @@ class _Runtime:
                     cast("eval_mod.Claim", job),
                     self.eval_id,
                     self.artifacts / "replays",
-                    eval_mod.RunOptions(admission=self.admission),
+                    eval_mod.RunOptions(admission=self.admission, sessions=self.sessions),
                 )
             return bool(out.get("ok")), None if out.get("ok") else str(out)
         except Exception as exc:  # noqa: BLE001 - report job failures, keep other games running
@@ -242,7 +244,10 @@ def run_worker(
         if error:
             raise ValueError(error)
         runtime = _Runtime(db_path, Path(artifacts), eval_id, admission)
-        return _Dispatcher(conn, runtime, worker_id, concurrency, max_games, poll_s).run()
+        try:
+            return _Dispatcher(conn, runtime, worker_id, concurrency, max_games, poll_s).run()
+        finally:
+            runtime.sessions.close()
     finally:
         if admission is not None:
             admission.close()

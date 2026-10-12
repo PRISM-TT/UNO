@@ -13,7 +13,8 @@ the separate **unoSDK** repository.
 - Engine + runner + match worker: `src/triad_uno/`
 - Authoritative wire contract: `src/triad_uno/schemas/*.json` (protocol v1.0),
   vendored by unoSDK
-- Ruleset: `docs/ruleset.md`
+- Player rulebook: `docs/rulebook.md`
+- Normative engine ruleset: `docs/ruleset.md`
 - Execution + isolation + GPU: `docs/match_worker.md`
 - Evaluation + scoring + operations: `docs/evaluation.md`, `docs/runbook.md`
 - Run tests: `uv run pytest`

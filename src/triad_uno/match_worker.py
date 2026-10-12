@@ -24,7 +24,9 @@ from __future__ import annotations
 import copy
 import shutil
 import subprocess
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
@@ -46,7 +48,7 @@ from .gpu import GpuReport, probe_gpu
 from .resources import AdmissionController, MatchResources
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from .agent_session import (
         BaselineAgent,
@@ -238,12 +240,21 @@ class MatchWorker:
         resources: MatchResources | None = None,
         admission: AdmissionController | None = None,
         baselines: Mapping[int, BaselineAgent] | None = None,
+        *,
+        persistent: bool = False,
     ) -> None:
         """Create a worker with fixed resources, admission, and baselines."""
         self.resources = resources or MatchResources()
         self.admission = admission or AdmissionController(self.resources)
         self.baselines: Mapping[int, BaselineAgent] = baselines or {}
         self.unhealthy_reason: str | None = None
+        self.persistent = persistent
+        self._sessions: dict[int, ProcSession] = {}
+        self._spec_keys: dict[int, tuple[object, ...]] = {}
+        self._release_slot: Callable[[], None] | None = None
+        self._request_counter = 0
+        self._daemon_checked = False
+        self._uses_gpu = False
 
     @property
     def healthy(self) -> bool:
@@ -265,17 +276,25 @@ class MatchWorker:
         if static_err is not None:
             msg = f"resource config rejected: {static_err}"
             raise ValueError(msg)
-        for spec in specs.values():
-            if spec.backend == "docker" and not docker_daemon_ok():
+        if any(spec.backend == "docker" for spec in specs.values()) and not self._daemon_checked:
+            if not docker_daemon_ok():
                 msg = "docker daemon unreachable"
                 raise BackendUnavailableError(msg)
+            self._daemon_checked = self.persistent
 
     def _ensure_spawn(self, ctx: _MatchContext, seat: int, deadline: float | None = None) -> bool:
         """Ensure a live session for one seat; return False on fault."""
         if seat in ctx.sessions and ctx.sessions[seat].alive:
             return True
+        previous = ctx.sessions.get(seat)
+        if previous is not None:
+            previous.kill()
+            if previous.cleanup_error:
+                self._mark_unhealthy(previous.cleanup_error)
+                raise WorkerUnhealthyError(previous.cleanup_error)
         try:
-            cmd = seat_command(ctx.specs[seat], self.resources, ctx.game_id)
+            execution_id = uuid.uuid4().hex if self.persistent else ctx.game_id
+            cmd = seat_command(ctx.specs[seat], self.resources, execution_id)
         except ValueError as exc:
             ctx.stats.record_fault(seat, "initialize", str(exc))
             return False
@@ -287,13 +306,14 @@ class MatchWorker:
         try:
             sess = SeatSession(
                 cmd,
-                ctx.game_id,
+                execution_id,
                 seat,
                 ctx.specs[seat].backend,
                 cwd=ctx.specs[seat].cwd,
                 env=ctx.specs[seat].env,
             )
             ctx.sessions[seat] = sess
+            sess.game_id = ctx.game_id
             if deadline is None:
                 startup_timeout = self.resources.startup_deadline_s
             else:
@@ -319,7 +339,11 @@ class MatchWorker:
         for sess in sessions.values():
             sess.kill()
         lingering = [s for s, sess in sessions.items() if not sess.is_process_gone()]
-        gpu_after = probe_gpu()
+        gpu_after = (
+            probe_gpu()
+            if any(sess.backend == "docker" for sess in sessions.values()) and gpu_before.available
+            else GpuReport(available=False, tool="none")
+        )
         cleanup_errors = {
             s: sess.cleanup_error for s, sess in sessions.items() if sess.cleanup_error
         }
@@ -351,11 +375,66 @@ class MatchWorker:
         chaos_kill: dict[int, list[int]] | None = None,
     ) -> tuple[GameState, MatchResult]:
         """Run one four-agent game with deadlines, fallback, and cleanup."""
+        if self.persistent:
+            self._check_ready(specs)
+            if self._release_slot is None:
+                self._release_slot = self.admission.reserve_match()
+            try:
+                return self._run_match(seed, specs, config, game_id, chaos_kill)
+            except BaseException:
+                self.close()
+                raise
         self.admission.acquire_match()
         try:
             return self._run_match(seed, specs, config, game_id, chaos_kill)
         finally:
             self.admission.release_match()
+
+    def close(self) -> None:
+        """Remove all warm executions before releasing their host reservation."""
+        if self._sessions:
+            self._finalize(
+                self._sessions,
+                None,
+                probe_gpu() if self._uses_gpu else GpuReport(available=False, tool="none"),
+            )
+        self._sessions.clear()
+        self._spec_keys.clear()
+        if self._release_slot is not None and self.healthy:
+            self._release_slot()
+            self._release_slot = None
+        # Keep the release closure alive when cleanup is uncertain.
+
+    def _reuse_sessions(self, specs: dict[int, SeatSpec]) -> dict[int, ProcSession]:
+        """Reuse matching executables even when their seats rotate."""
+
+        def key(spec: SeatSpec) -> tuple[object, ...]:
+            return (
+                spec.backend,
+                tuple(spec.cmd or []),
+                spec.image,
+                tuple(spec.entrypoint),
+                spec.gpu,
+                spec.cwd,
+                tuple(sorted((spec.env or {}).items())),
+            )
+
+        old = dict(self._sessions)
+        result = {}
+        keys = {seat: key(spec) for seat, spec in specs.items()}
+        for seat, identity in keys.items():
+            previous = next((s for s in old if self._spec_keys.get(s) == identity), None)
+            if previous is not None:
+                result[seat] = old.pop(previous)
+        for sess in old.values():
+            sess.kill()
+        errors = [sess.cleanup_error for sess in old.values() if sess.cleanup_error]
+        if errors:
+            self._mark_unhealthy(str(errors))
+            raise WorkerUnhealthyError(str(errors))
+        self._sessions = result
+        self._spec_keys = keys
+        return result
 
     def _run_match(
         self,
@@ -365,15 +444,17 @@ class MatchWorker:
         game_id: str | None,
         chaos_kill: dict[int, list[int]] | None,
     ) -> tuple[GameState, MatchResult]:
-        """Execute an admitted match; every session is local to this call."""
+        """Execute an admitted match with fresh game state and optional warm sessions."""
         self._check_ready(specs)
         config = config or GameConfig()
         game_id = game_id or f"g{seed}"
         chaos = chaos_kill or {}
-        gpu_before = probe_gpu()
+        uses_gpu = any(spec.gpu for spec in specs.values())
+        self._uses_gpu = uses_gpu
+        gpu_before = probe_gpu() if uses_gpu else GpuReport(available=False, tool="none")
         state = engine.new_game(config, seed)
-        sessions: dict[int, ProcSession] = {}
-        stats = GameStats()
+        sessions = self._reuse_sessions(specs) if self.persistent else {}
+        stats = GameStats(req_counter=self._request_counter)
         ctx = _MatchContext(
             specs=specs,
             game_id=game_id,
@@ -396,7 +477,20 @@ class MatchWorker:
         )
         result: MatchResult | None = None
         try:
-            run_initial_handshakes(set(specs), ensure_spawn, stats)
+            for seat, sess in list(sessions.items()):
+                checkpoint, fault = sess.begin_game(
+                    game_id,
+                    seat,
+                    stats.next_rid(game_id),
+                    config.max_turns,
+                    self.resources.startup_deadline_s,
+                )
+                if fault in {"process exited", "process pipe broken"}:
+                    # Legacy peers exit after done; restart under startup admission.
+                    ensure_spawn(seat)
+                else:
+                    record_spawn_result(stats, seat, checkpoint, fault)
+            run_initial_handshakes(set(specs) - set(sessions), ensure_spawn, stats)
             drive_game(state, drive_ctx)
             outcome = build_outcome(state)
             for seat, sess in sessions.items():
@@ -425,8 +519,21 @@ class MatchWorker:
             )
             return state, result
         finally:
-            # Cleanup always releases CPU/RAM/GPU reservations, even on error.
-            self._finalize(sessions, result, gpu_before)
+            self._request_counter = stats.req_counter
+            cleanup_errors = [
+                sess.cleanup_error for sess in sessions.values() if sess.cleanup_error
+            ]
+            if cleanup_errors:
+                self._mark_unhealthy(str(cleanup_errors))
+            if not self.persistent or result is None:
+                self._finalize(sessions, result, gpu_before)
+            else:
+                gpu_after = probe_gpu() if uses_gpu else GpuReport(available=False, tool="none")
+                result.gpu_after = {
+                    "available": gpu_after.available,
+                    "tool": gpu_after.tool,
+                    "used_mib": gpu_after.used_mib,
+                }
 
     def _baseline_action(self, state: GameState, seat: int) -> EngineAction:
         """Select a baseline action, falling back to the organizer policy."""
@@ -438,6 +545,50 @@ class MatchWorker:
                 raise AssertionError(msg)
             return action
         return baseline_action(state, seat, agent)
+
+
+class MatchWorkerPool:
+    """Own at most one warm table per executor thread for a finite batch."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._workers: list[MatchWorker] = []
+        self._lock = threading.Lock()
+
+    def get(
+        self,
+        resources: MatchResources,
+        admission: AdmissionController,
+        baselines: Mapping[int, BaselineAgent] | None = None,
+    ) -> MatchWorker:
+        """Get this thread's table, recycling it when execution limits change."""
+        worker = getattr(self._local, "worker", None)
+        if worker is None or worker.resources != resources or worker.admission is not admission:
+            if worker is not None:
+                worker.close()
+                with self._lock:
+                    self._workers.remove(worker)
+            worker = MatchWorker(resources, admission, baselines, persistent=True)
+            self._local.worker = worker
+            with self._lock:
+                self._workers.append(worker)
+        worker.baselines = baselines or {}
+        return worker
+
+    def close_current(self) -> None:
+        """Close this lane before removing its temporary submission directory."""
+        worker = getattr(self._local, "worker", None)
+        if worker is not None:
+            worker.close()
+            with self._lock:
+                self._workers.remove(worker)
+            del self._local.worker
+
+    def close(self) -> None:
+        """Close every executor table after the executor has stopped."""
+        for worker in self._workers:
+            worker.close()
+        self._workers.clear()
 
 
 def run_matches_concurrent(
@@ -453,10 +604,13 @@ def run_matches_concurrent(
     if max_workers is None:
         max_workers = worker.resources.match_concurrency
 
+    max_workers = min(max_workers, worker.resources.match_concurrency)
+    warm = MatchWorkerPool()
+
     def one(job: tuple[int, tuple[int, dict[int, SeatSpec]]]) -> MatchResult:
         """Run a single queued match and store its result."""
         index, (seed, specs) = job
-        match = MatchWorker(
+        match = warm.get(
             resources=worker.resources,
             admission=worker.admission,
             baselines=copy.deepcopy(worker.baselines),
@@ -464,4 +618,7 @@ def run_matches_concurrent(
         _, res = match.run_match(seed, specs, game_id=f"g{seed}-{index}")
         return res
 
-    return list(bounded_map(one, enumerate(jobs), max_workers))
+    try:
+        return list(bounded_map(one, enumerate(jobs), max_workers))
+    finally:
+        warm.close()

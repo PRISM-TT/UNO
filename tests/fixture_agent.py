@@ -23,7 +23,7 @@ def _send(message: JsonDict) -> None:
 
 
 def main() -> None:
-    """Run the newline-JSON protocol loop until game_over."""
+    """Run the newline-JSON protocol loop until stdin closes."""
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -47,7 +47,6 @@ def main() -> None:
             )
         elif message_type == "game_over":
             _send({"type": "done", "request_id": message["request_id"]})
-            return
 
 
 if __name__ == "__main__":
