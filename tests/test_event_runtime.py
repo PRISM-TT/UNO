@@ -25,9 +25,9 @@ IMAGE = "example/uno@sha256:" + "a" * 64
 FIXTURE = Path(__file__).with_name("fixture_agent.py")
 
 
-@pytest.mark.parametrize("players", range(2, 11))
 @pytest.mark.parametrize("hand", [1, 7, 10])
-def test_configured_dealing(players, hand):
+def test_configured_dealing(hand):
+    players = 4
     config = engine.GameConfig(players=players, initial_hand_size=hand, max_turns=30)
     for seed in range(12):
         state = engine.new_game(config, seed)
@@ -45,7 +45,7 @@ def test_configured_dealing(players, hand):
         assert sum(ranked["points"].values()) == pytest.approx(sum(config.position_points))
 
 
-@pytest.mark.parametrize("kwargs", [{"players": 1}, {"players": 11}, {"players": True},
+@pytest.mark.parametrize("kwargs", [{"players": p} for p in (1, 2, 3, 5, 8, 10, 11, True, 4.0)] + [
     {"initial_hand_size": 0}, {"players": 4, "initial_hand_size": 26},
     {"max_turns": 0}, {"position_points": [5, 3]}, {"position_points": [5, 3, 2, float("nan")]},
     {"decks": 2}])
@@ -61,10 +61,11 @@ def test_partial_tie_scoring_and_zero_leader():
     assert outcome["ranking"] == [[2], [0, 1, 3]]
     assert outcome["points"] == {"2": 5., "0": 2., "1": 2., "3": 2.}
     rows = scoreboard([], ["a", "b"])
-    assert all(r["rank"] == 1 and r["relative_score"] == 0 for r in rows)
+    assert [r["rank"] for r in rows] == [1, 2]
+    assert all(r["relative_score"] == 0 for r in rows)
 
 
-@pytest.mark.parametrize("teams,appearances,players", [(100, 5, 4), (12, 5, 4), (7, 6, 3), (10, 3, 2), (11, 10, 10)])
+@pytest.mark.parametrize("teams,appearances,players", [(100, 5, 4), (12, 5, 4), (7, 8, 4), (10, 6, 4), (11, 4, 4)])
 def test_quotas_and_deal_independence(teams, appearances, players):
     names = [f"team#{i}" for i in range(1, teams + 1)]
     games = build_schedule(names, appearances, 45, players)
@@ -82,6 +83,14 @@ def test_quotas_and_deal_independence(teams, appearances, players):
 def test_impossible_quotas():
     with pytest.raises(ValueError, match="divisible"):
         build_schedule(list("abcde"), 1, 0, 4)
+
+
+@pytest.mark.parametrize("players", [2, 3, 5, 8, 10, True, 4.0])
+def test_schedule_rejects_non_four_player_tables(players):
+    with pytest.raises(ValueError, match="four players"):
+        build_schedule([str(i) for i in range(12)], 20, 0, players)
+    with pytest.raises(ValueError, match="four players"):
+        audit_schedule([], [], 0, players)
 
 
 def req(gpu=0):
@@ -151,8 +160,8 @@ def test_docker_contract_and_unique_names():
         assert "device=GPU-abc" in command and "UNO_GPU_MEMORY_BYTES=10" in command
         assert "--memory-swap" in command and "--pids-limit" in command
     labels = {"org.triad-uno." + k: v for k, v in {"protocol": "1.0", "runtime": "2", "sdk": "uno-sdk-2", "cpu": "1", "ram-bytes": "10", "scratch-bytes": "10", "pids": "64", "gpu": "false", "gpu-bytes": "0"}.items()}
-    data = {"Os": "linux", "Architecture": "amd64", "RepoDigests": [IMAGE], "Id": "id", "Config": {"Entrypoint": ["python", "agent.py"], "User": "10000:10000", "Labels": labels}}
-    with patch("triad_uno.event_submissions.subprocess.run", side_effect=lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps([data]))):
+    data = {"Size": 1000, "Os": "linux", "Architecture": "amd64", "RepoDigests": [IMAGE], "Id": "id", "Config": {"Entrypoint": ["python", "agent.py"], "User": "10000:10000", "Labels": labels}}
+    with patch("triad_uno.event_submissions.subprocess.run", side_effect=lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps([data]))), patch("triad_uno.limits.uncompressed_image_size", return_value=1000):
         assert inspect_image(IMAGE).image_id == "id"
         data["Config"]["User"] = "root"
         with pytest.raises(ValueError, match="USER"):
@@ -160,23 +169,23 @@ def test_docker_contract_and_unique_names():
 
 
 def test_runtime_sdk_lifecycle():
-    commands = {s: [sys.executable, str(FIXTURE)] for s in range(3)}
-    result = run_commands(commands, seed=3, config=engine.GameConfig(players=3, initial_hand_size=2, max_turns=20), trusted_development=True)
+    commands = {s: [sys.executable, str(FIXTURE)] for s in range(4)}
+    result = run_commands(commands, seed=3, config=engine.GameConfig(initial_hand_size=2, max_turns=20), trusted_development=True)
     assert not result.faults and not sum(result.fallbacks.values())
     assert result.state.outcome is not None
 
 
 def test_restart_cap_and_fault_fallback():
-    commands = {s: [sys.executable, "-c", "raise SystemExit(1)"] for s in range(2)}
-    result = run_commands(commands, seed=3, config=engine.GameConfig(players=2, max_turns=4),
+    commands = {s: [sys.executable, "-c", "raise SystemExit(1)"] for s in range(4)}
+    result = run_commands(commands, seed=3, config=engine.GameConfig(max_turns=20),
                           max_restarts=0, trusted_development=True)
     assert sum(result.fallbacks.values()) > 0
-    assert len(result.faults) == 2
+    assert len(result.faults) == 4
 
 
 def test_infrastructure_launch_never_scores():
     with pytest.raises(InfrastructureError):
-        run_commands({s: ["missing-executable-uno-test"] for s in range(2)}, config=engine.GameConfig(players=2), trusted_development=True)
+        run_commands({s: ["missing-executable-uno-test"] for s in range(4)}, config=engine.GameConfig(), trusted_development=True)
 
 
 @pytest.mark.parametrize("script", ["print('x'*5000,flush=True)", "print('bad json',flush=True)", "print('x\\n'*1000,flush=True)"])
@@ -301,10 +310,19 @@ def test_manifest_rejects_before_any_docker(tmp_path):
         inspect.assert_not_called()
 
 
+@pytest.mark.parametrize("players", [2, 3, 5, 8, 10])
+def test_manifest_rejects_non_four_player_tables_before_docker(players, tmp_path):
+    from triad_uno.event import run_event
+    with patch("triad_uno.event.inspect_image") as inspect:
+        with pytest.raises(ValueError, match="four players"):
+            run_event({"game": {"players": players}, "teams": []}, tmp_path)
+        inspect.assert_not_called()
+
+
 def test_runtime_change_rejected_before_preflight(tmp_path):
     from triad_uno import event
-    manifest = {"game":{"players":2,"max_turns":1},"appearances":1,
-                "teams":[{"team":t,"image":IMAGE} for t in ("a","b")],
+    manifest = {"game":{"players":4,"max_turns":1},"appearances":1,
+                "teams":[{"team":t,"image":IMAGE} for t in ("a","b","c","d")],
                 "host":{"cpu":4,"ram_bytes":40,"scratch_bytes":40,"lock_dir":str(tmp_path / "host")}}
     output = tmp_path / "event"
     output.mkdir()
@@ -320,14 +338,14 @@ def test_runtime_change_rejected_before_preflight(tmp_path):
 def test_accept_and_resume_without_reexecution(tmp_path):
     from triad_uno import event
     from triad_uno.event_runner import RunnerResult
-    manifest = {"game":{"players":2,"max_turns":1}, "appearances":1,
-                "teams":[{"team":t,"image":IMAGE} for t in ("a","b")],
+    manifest = {"game":{"players":4,"max_turns":1}, "appearances":1,
+                "teams":[{"team":t,"image":IMAGE} for t in ("a","b","c","d")],
                 "host":{"cpu":4,"ram_bytes":40,"scratch_bytes":40,"lock_dir":str(tmp_path / "host")}}
     def fake_match(items, seed, config, *args, **kwargs):
         state = engine.new_game(config, seed)
         while state.outcome is None:
             engine.step(state, engine.fallback_action(state))
-        return RunnerResult(state, {0:0,1:0}, [], {0:[],1:[]}, [], {}, {})
+        return RunnerResult(state, dict.fromkeys(range(4), 0), [], {s:[] for s in range(4)}, [], {}, {})
     with patch.object(event.platform, "platform", return_value="test-platform"), patch.object(event,"inspect_image",return_value=ImageSubmission(IMAGE,"id",req())), patch.object(event.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"{}")), patch.object(event,"preflight",return_value={"passed":True}), patch.object(event,"run_match",side_effect=fake_match) as match:
         output = tmp_path / "run"
         first = event.run_event(manifest, output)

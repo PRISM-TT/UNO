@@ -14,7 +14,7 @@ Plus: 4×wild, 4×wild_draw_four → 108.
 ## 2. Deal and setup
 
 - Shuffle with explicit seeded RNG (`random.Random(seed)`).
-- Use one fixed 108-card deck. Configure 2–10 players and a positive initial hand size (default 4 and 7). Deal only that many per seat round-robin. Require players × initial_hand_size <= 103 to guarantee a non-WD4 initial discard. The rest remain in the draw pile.
+- Use one fixed 108-card deck and exactly four players. Configure a positive initial hand size (default 7). Deal that many per seat round-robin. Require 4 × initial_hand_size <= 103 to guarantee a non-WD4 initial discard. The rest remain in the draw pile.
 - Flip one initial discard. While it is Wild Draw Four: return it to the
   draw pile, reshuffle, reveal another.
 - Choose starter uniformly from the configured seats with the same RNG.

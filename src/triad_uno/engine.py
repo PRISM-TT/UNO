@@ -57,8 +57,8 @@ class GameConfig:
     position_points: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
-        if type(self.players) is not int or not 2 <= self.players <= 10:
-            raise ValueError("players must be an integer from 2 to 10")
+        if type(self.players) is not int or self.players != SEATS:
+            raise ValueError("UNO requires exactly four players")
         if type(self.initial_hand_size) is not int or self.initial_hand_size < 1:
             raise ValueError("initial_hand_size must be a positive integer")
         # Reserve five cards: four could be WD4, which cannot start the discard.
@@ -69,7 +69,7 @@ class GameConfig:
         if self.ruleset_version != RULESET_VERSION:
             raise ValueError("unsupported UNO ruleset")
         if self.position_points is None:
-            self.position_points = (5., 3., 2., 1.) if self.players == 4 else tuple(float(i) for i in range(self.players, 0, -1))
+            self.position_points = (5., 3., 2., 1.)
         self.position_points = tuple(self.position_points)
         if len(self.position_points) != self.players or any(
             type(p) not in (int, float) or not math.isfinite(p) or p < 0

@@ -94,6 +94,36 @@ def test_builders_match_schemas(schemas: dict[str, dict[str, Any]]) -> None:
     get_validator("done", schemas).validate(protocol.build_done("g1-d9"))
 
 
+@pytest.mark.parametrize("players", [2, 3, 5, 8, 10, True, "4"])
+def test_initialize_rejects_non_four_player_tables(players, schemas) -> None:
+    message = protocol.build_initialize("g", 0, "r", 10,
+                                       config={"max_turns": 10, "players": players})
+    assert protocol.validate_organizer_message(message) == "invalid players"
+    assert not get_validator("initialize", schemas).is_valid(message)
+
+
+@pytest.mark.parametrize("seat", [-1, 4, 9, True, 1.5])
+def test_initialize_rejects_invalid_seats(seat, schemas) -> None:
+    message = protocol.build_initialize("g", seat, "r", 10,
+                                       config={"max_turns": 10, "players": 4})
+    assert protocol.validate_organizer_message(message) == "invalid seat"
+    assert not get_validator("initialize", schemas).is_valid(message)
+
+
+def test_observation_and_outcome_schemas_require_four_seats(schemas) -> None:
+    state = engine.new_game(seed=6)
+    obs = engine.observe(state, state.current_seat)
+    validator = get_validator("observation", schemas)
+    assert validator.is_valid(obs)
+    for size in (2, 3, 5, 8, 10):
+        assert not validator.is_valid({**obs, "hand_sizes": [7] * size})
+    assert not validator.is_valid({**obs, "seat": 4})
+    assert not validator.is_valid({**obs, "finished_order": [4]})
+    outcome = {"placements": [0, 1, 2, 4], "is_draw": False,
+               "unfinished": [], "reason": "all_placed"}
+    assert not get_validator("outcome", schemas).is_valid(outcome)
+
+
 def test_response_validation_rejects_faults() -> None:
     """Agent-response validation rejects stale ids, illegal ids, and oversized state."""
     legal = {"a0", "a1"}

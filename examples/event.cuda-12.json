@@ -67,7 +67,7 @@
     "ram_bytes": 1073741824,
     "scratch_bytes": 134217728,
     "max_processes": 64,
-    "gpu_bytes": 536870912,
+    "gpu_bytes": 1073741824,
     "startup_seconds": 60,
     "decision_seconds": 5
   },

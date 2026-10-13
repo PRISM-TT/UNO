@@ -27,7 +27,7 @@
     "seat": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 9
+      "maximum": 3
     },
     "phase": {
       "type": "string",
@@ -119,8 +119,8 @@
     },
     "hand_sizes": {
       "type": "array",
-      "minItems": 2,
-      "maxItems": 10,
+      "minItems": 4,
+      "maxItems": 4,
       "items": {
         "type": "integer",
         "minimum": 0
@@ -172,7 +172,7 @@
       "items": {
         "type": "integer",
         "minimum": 0,
-        "maximum": 9
+        "maximum": 3
       }
     },
     "is_finished": {

@@ -41,5 +41,47 @@ def scoreboard(results, teams):
     leader = max((row["total_points"] for row in rows), default=0)
     for row in rows:
         row["relative_score"] = 100 * row["total_points"] / leader if leader else 0.
-        row["rank"] = 1 + sum(other["total_points"] > row["total_points"] for other in rows)
-    return sorted(rows, key=lambda r: (-r["total_points"], r["team"]))
+
+    # First form score tiers. The first tier compares against the next tier
+    # below; later tiers compare against the immediately preceding ranked team.
+    ordered = sorted(rows, key=lambda r: (-r["total_points"], r["team"]))
+    tiers = []
+    for row in ordered:
+        if not tiers or row["total_points"] != tiers[-1][0]["total_points"]:
+            tiers.append([row])
+        else:
+            tiers[-1].append(row)
+
+    def victories_against(team, opponents):
+        wins = 0
+        for result in results:
+            seats = result["seats"]
+            if team not in seats:
+                continue
+            own_points = result["points"][team]
+            for opponent in opponents:
+                if opponent in seats and own_points > result["points"][opponent]:
+                    wins += 1
+        return wins
+
+    ranked = []
+    next_rank = 1
+    for index, tier in enumerate(tiers):
+        if len(tier) > 1:
+            if index == 0:
+                reference_tier = tiers[1] if len(tiers) > 1 else []
+            else:
+                reference_tier = [ranked[-1]]
+            reference_teams = [row["team"] for row in reference_tier]
+            tier.sort(
+                key=lambda row: (
+                    -victories_against(row["team"], reference_teams),
+                    -row["wins"],
+                    row["team"],
+                )
+            )
+        for row in tier:
+            row["rank"] = next_rank
+            ranked.append(row)
+            next_rank += 1
+    return ranked

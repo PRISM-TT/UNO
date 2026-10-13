@@ -150,7 +150,7 @@ def _validate_organizer_body(mtype: str, msg: JsonDict) -> str | None:
         if not isinstance(config, dict):
             return _bad("invalid config")
         players = config.get("players", 4)
-        if type(players) is not int or not 2 <= players <= 10:
+        if type(players) is not int or players != 4:
             return _bad("invalid players")
         seat = msg.get("seat")
         return None if type(seat) is int and 0 <= seat < players else _bad("invalid seat")

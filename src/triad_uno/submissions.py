@@ -29,13 +29,14 @@ from .baselines import HeuristicAgent
 from .engine import GameConfig
 from .match_worker import MatchResult, MatchWorker, SeatSpec
 from .resources import MatchResources
+from .limits import MAX_SUBMISSION_BYTES, validate_image_size
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Sequence
 
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB compressed
-MAX_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_UPLOAD_BYTES = MAX_SUBMISSION_BYTES
+MAX_EXTRACTED_BYTES = MAX_SUBMISSION_BYTES
 MAX_FILES = 10_000
 
 REQUIRED_TOP = {"submission.json", "Dockerfile", "src", "README.md", "provenance.md"}
@@ -88,6 +89,8 @@ def _read_zip(archive: bytes) -> tuple[dict[str, bytes] | None, str | None]:
         for name in names:
             if _unsafe_path(name):
                 return None, f"unsafe path: {name}"
+            if total + z.getinfo(name).file_size > MAX_EXTRACTED_BYTES:
+                return None, "extracted size exceeds 1.5 GiB submission limit"
             data = z.read(name)
             total += len(data)
             if total > MAX_EXTRACTED_BYTES:
@@ -109,6 +112,8 @@ def _read_tar(archive: bytes) -> tuple[dict[str, bytes] | None, str | None]:
             if _unsafe_path(m.name):
                 return None, f"unsafe path: {m.name}"
             if m.isfile():
+                if total + m.size > MAX_EXTRACTED_BYTES:
+                    return None, "extracted size exceeds 1.5 GiB submission limit"
                 f = t.extractfile(m)
                 data = f.read() if f else b""
                 total += len(data)
@@ -151,7 +156,7 @@ def _parse_manifest(files: dict[str, bytes]) -> tuple[JsonDict | None, str | Non
 def safe_extract(archive: bytes, filename: str) -> tuple[dict[str, bytes] | None, str | None]:
     """Extract in-memory; reject unsafe paths, oversize, excess files."""
     if len(archive) > MAX_UPLOAD_BYTES:
-        return None, "archive exceeds 2 GiB upload limit"
+        return None, "archive exceeds 1.5 GiB upload limit"
     files, err = _read_archive(archive, filename)
     if err is not None or files is None:
         return None, err
@@ -358,8 +363,13 @@ def _build_image(context: Path, digest: str) -> tuple[str | None, JsonDict]:
             "error": (built.stderr or "docker build failed")[-4000:],
         }
     try:
+        inspected = subprocess.run(
+            [exe, "image", "inspect", tag], capture_output=True, text=True,
+            timeout=30, check=True,
+        )
+        validate_image_size(json.loads(inspected.stdout)[0], tag)
         image = _image_digest(tag, exe)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
         return None, {"mode": "docker", "ok": False, "error": str(exc)}
     if not image:
         return None, {"mode": "docker", "ok": False, "error": "image digest unavailable"}

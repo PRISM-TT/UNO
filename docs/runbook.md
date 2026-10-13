@@ -58,7 +58,7 @@ not a hard VRAM cap.
 Set `--host-cpus`, `--host-ram-gib`, and `--host-gpu-gib` to the capacities allocated
 to this evaluator when using another host. Checks reserve all four agents for
 every possible active game: with the default per-agent limits, two games require
-8 CPUs and 32 GiB RAM. Two fully GPU-backed games require 8 GiB of GPU
+8 CPUs and 8 GiB agent RAM, plus organizer/OS headroom. Two fully GPU-backed games require 8 GiB of GPU
 allowance. CPU-only games do not reserve GPU memory. CPU/RAM/VRAM headroom and
 actual throughput still need the pre-event rehearsal.
 

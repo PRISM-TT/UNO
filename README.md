@@ -1,6 +1,6 @@
 # Event runtime update (2026-10-11)
 
-Official competition uses `python -m triad_uno.event`, immutable Docker images, configurable 2–10 players and initial hands, one fixed deck, quota scheduling and position scoring. See [RUNNING.md](RUNNING.md) and [CHANGELOG.md](CHANGELOG.md). The historical workflows below are development/legacy interfaces.
+Official competition uses `python -m triad_uno.event`, immutable Docker images, exactly four players, configurable initial hands, one fixed deck, quota scheduling and position scoring. See [RUNNING.md](RUNNING.md) and [CHANGELOG.md](CHANGELOG.md). The historical workflows below are development/legacy interfaces.
 
 # Triad Tactics — UNO evaluation engine (Triad UNO v1)
 
@@ -37,3 +37,9 @@ Python baseline simulations do not gain the same CPU parallelism.
 Official evaluation workers default to the frozen manifest's
 `resources.match_concurrency`. See [the runbook](docs/runbook.md) for creating a
 parallel evaluation and sizing its host budgets.
+
+## Participant resource limits
+
+RAM is limited to **1 GiB**, GPU VRAM to **1 GiB**, and the complete submission to
+**1.5 GiB**. Existing turn-limit scoring and timing rules remain unchanged.
+See [resource limits and the Git-aware size checker](docs/resource-limits.md).

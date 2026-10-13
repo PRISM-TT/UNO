@@ -1,0 +1,79 @@
+[
+    {
+        "Id": "sha256:05786bf7884493cbdbaa7329a2c733c53c7a27363a31ddba3287f01639753f45",
+        "RepoTags": [
+            "triad-uno-rehearsal:20261012"
+        ],
+        "RepoDigests": [
+            "triad-uno-rehearsal@sha256:05786bf7884493cbdbaa7329a2c733c53c7a27363a31ddba3287f01639753f45"
+        ],
+        "Parent": "",
+        "Comment": "buildkit.dockerfile.v0",
+        "Created": "2026-10-12T17:07:44.573259055Z",
+        "DockerVersion": "",
+        "Author": "",
+        "Architecture": "amd64",
+        "Os": "linux",
+        "Size": 49711752,
+        "GraphDriver": {
+            "Data": null,
+            "Name": "overlayfs"
+        },
+        "RootFS": {
+            "Type": "layers",
+            "Layers": [
+                "sha256:15f1c8eb1ab18eae260c7fb6296434cbe1ff0e1e30fd814ae92a80dd54005e62",
+                "sha256:56864e09c37360dbf846cf5ac9fc3090034f02e382fd0fbe4c7b576207436200",
+                "sha256:ba18d048b43a42f86dc288babadbdfe01602571200fd60c9e172deb8abf4147f",
+                "sha256:020f37c339b9fc549a11bcc5a937b81e3500281270bb62edde29022b27919d86",
+                "sha256:860c8b4560df1b0ce0dc53178120b6eb96e35c4612a15aa4db9fac4b80825b3c",
+                "sha256:435a3feb0dcf71f9cdab25bde9965b431c02e73cb42cc55c2df16b943166237d",
+                "sha256:38490717e51ddb3d2a7a5d63231c549513c22e69a0b4fa8d995cdca1314b0f1d",
+                "sha256:a0be430db5a000046578474da0b2035c12465dc4fcb855bc0ffdde3522d4f4f4",
+                "sha256:fb5e5f56909f32ed005a38436a5937a37ad5e629147612eae0f5390b1add395f",
+                "sha256:573a0f930cd9748f99fd775d59b17ace8f370048b08b3974434a70c37e08664d"
+            ]
+        },
+        "Metadata": {
+            "LastTagTime": "2026-10-12T17:07:44.836815555Z"
+        },
+        "Descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:05786bf7884493cbdbaa7329a2c733c53c7a27363a31ddba3287f01639753f45",
+            "size": 856
+        },
+        "Config": {
+            "Cmd": null,
+            "Entrypoint": [
+                "python",
+                "src/benchmark_agent.py"
+            ],
+            "Env": [
+                "PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG=C.UTF-8",
+                "GPG_KEY=A035C8C19219BA821ECEA86B64E628F8D684696D",
+                "PYTHON_VERSION=3.11.17",
+                "PYTHON_SHA256=bfb74ad39efae27cda510f134ab408e00f9992c56851cfc0b1cdb5646da11599",
+                "PYTHONUNBUFFERED=1",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "PYTHONIOENCODING=utf-8",
+                "HOME=/tmp"
+            ],
+            "Labels": {
+                "org.triad-uno.cpu": "1",
+                "org.triad-uno.gpu": "false",
+                "org.triad-uno.gpu-bytes": "0",
+                "org.triad-uno.pids": "64",
+                "org.triad-uno.protocol": "1.0",
+                "org.triad-uno.ram-bytes": "1073741824",
+                "org.triad-uno.runtime": "2",
+                "org.triad-uno.scratch-bytes": "134217728",
+                "org.triad-uno.sdk": "uno-sdk-2"
+            },
+            "OnBuild": null,
+            "User": "10000:10000",
+            "Volumes": null,
+            "WorkingDir": "/app"
+        }
+    }
+]

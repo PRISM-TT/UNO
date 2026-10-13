@@ -1,0 +1,3 @@
+The push refers to repository [127.0.0.1:50262/uno-benchmark]
+0304fb6786fa: Waiting
+failed to do request: Head "https://127.0.0.1:50262/v2/uno-benchmark/blobs/sha256:0304fb6786fa7dc82b4b7299dd2e770b926b642b9c84979a8ea9afecff34a9cd": dial tcp 127.0.0.1:50262: connect: connection refused

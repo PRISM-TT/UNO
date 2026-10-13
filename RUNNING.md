@@ -82,8 +82,8 @@ mutable tags or local image IDs. See `../unoSDK/docs/docker-submission.md`.
 
 ## Configuration, scheduling, and scoring
 
-One fixed 108-card deck; there is **no deck-count option**. Players: integers
-2–10. Initial hand size: positive integer with `players * initial_hand_size <=
+One fixed 108-card deck; there is **no deck-count option**. Every game has
+exactly four players (`players: 4`). Other player counts are rejected. Initial hand size: positive integer with `players * initial_hand_size <=
 103`. Reserving five undealt cards guarantees that at least one remaining card
 is not Wild Draw Four, which is forbidden as the initial discard. This deliberately
 rejects near-full-deck settings whose initialization could otherwise depend on
@@ -100,7 +100,7 @@ Do not substitute other commercial/house-rule variants.
 in non-increasing order. Finishers rank in the order they empty their hands;
 the final remaining player is automatically placed. At the turn cap, unfinished
 players form one tied group and split the points for all remaining positions.
-No hand-size or alphabetical game tiebreaker is used. A pure four-way draw with
+No hand-size or alphabetical game tiebreaker is used for an individual game. Final track ties use the participant rulebook procedure. A pure four-way draw with
 5/3/2/1 still gives 2.75 each. **Breaking scoring change:** a partial draw now
 preserves confirmed finishers' points, rather than awarding 2.75 to everyone.
 The legacy `scoring.py` remains available only for old evaluation artifacts.
@@ -293,3 +293,19 @@ contention can time out; quotas do not guarantee all opponents meet; slow agents
 may force incomplete events via the wall deadline; full histories increase I/O;
 storage and real throughput require rehearsal. No admission websites, accounts,
 registration services or model-training pipeline were added.
+
+## Fixed participant limits and source checks
+
+Per-agent RAM and GPU VRAM are capped at 1 GiB. Complete source archives and
+Docker images are capped at 1.5 GiB; existing turn limits and scoring stay unchanged.
+Use the trusted organizer checker against the participant checkout:
+
+```sh
+python tools/check_submission_size.py --repo /path/to/participant --revision FROZEN_SHA --image REGISTRY/TEAM@sha256:DIGEST
+```
+
+Run from this organizer repository. The source check respects Git ignore rules;
+tracked files always count. Fetch/materialize every frozen LFS asset before packaging.
+See [resource limits](docs/resource-limits.md). Old cached images with larger resource
+labels must be rebuilt before admission; historical rehearsal reports are not the
+current resource policy.

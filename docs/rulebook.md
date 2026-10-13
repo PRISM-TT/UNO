@@ -44,7 +44,7 @@ When the draw pile runs out, the engine shuffles the discard pile back into a dr
 
 UNO declaration is automatic; there is no separate call to make when you have one card. Your placement is recorded when you empty your hand. A finishing Skip or Reverse still takes effect. A finishing Draw Two or Wild Draw Four still applies its penalty before your finish is recorded, unless the next player continues the penalty chain. A finishing Wild or Wild Draw Four still sets the active colour.
 
-Play continues until three players have finished. The remaining player is fourth. If the configured turn limit is reached first (1,000 turns by default), the game is recorded as a draw. Tournament scoring gives each player 2.75 points for a turn-limit draw, including games where earlier finishes were recorded.
+Play continues until three players have finished. The remaining player is fourth. If the configured turn limit is reached first (1,000 turns by default), confirmed finishes stand. Unfinished players share the points for the remaining placement positions equally. A four-way turn-limit draw with no confirmed finishers gives 2.75 points each.
 
 | Result | Points |
 |---|---:|
@@ -52,10 +52,20 @@ Play continues until three players have finished. The remaining player is fourth
 | 2nd | 3 |
 | 3rd | 2 |
 | 4th | 1 |
-| Turn-limit draw | 2.75 each |
+| Four-way turn-limit draw, no finishers | 2.75 each |
 
 ## Information and event handling
 
 You can see your own cards and public information such as the top discard, active colour, direction, player hand sizes, and public game history. Other players' cards and the order of the draw pile are hidden.
 
 In SDK or event play, a malformed, missing, late, or illegal agent response is replaced by a deterministic legal fallback so the game can continue. Fallbacks count against the agent's validation result. See the SDK's [rules and evaluation guide](../../unoSDK/docs/rules-evaluation.md) and [protocol guide](../../unoSDK/docs/protocol.md) for submission behavior.
+
+## Execution and submission limits
+
+Algorithms and non-language ML models have the same limits: **1 GiB RAM**,
+**1 GiB GPU VRAM** when using a GPU, and **1.5 GiB** for the complete frozen
+submission and final runtime image. These are binary units (GiB); source size
+is measured without Git metadata and image size includes runtime dependencies.
+The existing configured turn limit and sharing of remaining placement points
+remain in effect; there is no new one-point penalty. See
+[resource limits](resource-limits.md) for enforcement and the pre-submission checker.

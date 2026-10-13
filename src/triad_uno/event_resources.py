@@ -15,12 +15,13 @@ from threading import Condition, Lock, Semaphore, local
 from .file_locks import fcntl
 from .host_slots import HostSlots
 from .atomic import atomic_write_json
+from .limits import MAX_RAM_BYTES, MAX_GPU_BYTES
 
 
 @dataclass(frozen=True)
 class ResourceLimits:
     cpu: float = 1.0
-    ram_bytes: int = 4 * 1024**3
+    ram_bytes: int = MAX_RAM_BYTES
     gpu_bytes: int = 0
     scratch_bytes: int = 1024**3
     max_processes: int = 128
@@ -40,6 +41,10 @@ class ResourceLimits:
                 raise ValueError(field + " must be positive integer")
         if type(self.gpu_bytes) is not int or self.gpu_bytes < 0:
             raise ValueError("gpu_bytes must be nonnegative integer")
+        if self.ram_bytes > MAX_RAM_BYTES:
+            raise ValueError("RAM allowance per agent cannot exceed 1 GiB")
+        if self.gpu_bytes > MAX_GPU_BYTES:
+            raise ValueError("GPU allowance per agent cannot exceed 1 GiB")
         if any(
             type(v) not in (int, float) or not math.isfinite(v) or v <= 0
             for v in (self.startup_seconds, self.decision_seconds)

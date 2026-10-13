@@ -25,10 +25,12 @@ benchmark, not a promise — freeze the count only after measuring the A40
 
 ## Scoring
 
-Per game: 1st=5, 2nd=3, 3rd=2, 4th=1, turn-limit draw=2.75 each. A turn-limit
-outcome is a four-way draw even when some seats emptied their hands before the
-limit. Final score is the
-mean over scheduled valid games; exact ties share placement. Uncertainty is
+Per game: 1st=5, 2nd=3, 3rd=2, 4th=1. At a turn limit, confirmed finishers
+retain their placement points and unfinished players share the remaining placement
+points equally (2.75 each only when no player finished). Official event ranks are
+unique under the published tiebreaks; see RUNNING.md and event_scoring.py. The
+legacy scoring.py path is retained for historical evaluation artifacts. Final
+benchmark score is the mean over scheduled valid games. Uncertainty is
 the block-clustered standard error (blocks share a setup ⇒ correlated).
 
 Multiplayer ratings are practice-only signals; prizes use this fixed-schedule

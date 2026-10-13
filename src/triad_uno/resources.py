@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from .host_slots import HostSlots
+from .limits import MAX_RAM_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -56,7 +57,7 @@ class MatchResources:
 
     match_concurrency: int = 1
     cpu_per_agent: float = 1.0
-    ram_per_agent_gib: float = 4.0
+    ram_per_agent_gib: float = 1.0
     gpu_mem_per_agent_gib: float = MAX_GPU_MEM_PER_AGENT_GIB
     startup_deadline_s: float = 60.0
     decision_deadline_s: float = 5.0
@@ -87,6 +88,8 @@ class MatchResources:
         if self.gpu_mem_per_agent_gib > MAX_GPU_MEM_PER_AGENT_GIB:
             msg = f"GPU allowance per agent cannot exceed {MAX_GPU_MEM_PER_AGENT_GIB:g} GiB"
             raise ValueError(msg)
+        if self.ram_per_agent_gib * 1024**3 > MAX_RAM_BYTES:
+            raise ValueError("RAM allowance per agent cannot exceed 1 GiB")
 
     def docker_flags(self, *, gpu: bool) -> list[str]:
         """Isolation + limit flags shared by every agent container."""
@@ -101,6 +104,8 @@ class MatchResources:
             "--user",
             "65532:65532",
             "--memory",
+            f"{self.ram_per_agent_gib:g}g",
+            "--memory-swap",
             f"{self.ram_per_agent_gib:g}g",
             "--cpus",
             f"{self.cpu_per_agent:g}",

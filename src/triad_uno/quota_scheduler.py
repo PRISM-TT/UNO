@@ -27,8 +27,10 @@ def build_schedule(
         or any(not isinstance(t, str) or not t for t in teams)
     ):
         raise ValueError("teams must be non-empty and unique")
-    if type(players) is not int or not 2 <= players <= 10 or len(teams) < players:
-        raise ValueError("need 2-10 players and at least that many teams")
+    if type(players) is not int or players != 4:
+        raise ValueError("UNO requires exactly four players")
+    if len(teams) < players:
+        raise ValueError("need at least four teams")
     if type(appearances) is not int or appearances <= 0:
         raise ValueError("appearances must be positive")
     if len(teams) * appearances % players:
@@ -104,6 +106,8 @@ def build_schedule(
 
 
 def audit_schedule(schedule, teams, appearances, players=4):
+    if type(players) is not int or players != 4:
+        raise ValueError("UNO requires exactly four players")
     counts = Counter()
     seats = {t: Counter() for t in teams}
     pairs = Counter()

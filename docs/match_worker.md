@@ -29,7 +29,7 @@ Every agent container runs with:
 docker run --rm -i --network none --read-only \
   --cap-drop ALL --security-opt no-new-privileges \
   --user 65532:65532 \
-  --memory 4g --cpus 1 --pids-limit 128 \
+  --memory 1g --memory-swap 1g --cpus 1 --pids-limit 128 \
   --tmpfs /tmp:size=1G,mode=1777 \
   [--gpus all] <image> <entrypoint...>
 ```

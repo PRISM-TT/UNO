@@ -1,0 +1,7 @@
+{
+  "UNO": "386eee85e8f9a8c87efc08277b966e753e1327a5",
+  "unoEngine": "fd5c0671393da64a3c82f0951c728b613c32d9a6",
+  "image": "triad-uno-rehearsal@sha256:05786bf7884493cbdbaa7329a2c733c53c7a27363a31ddba3287f01639753f45",
+  "platform": "linux/amd64",
+  "host": "Docker Desktop on macOS, CPU emulation"
+}

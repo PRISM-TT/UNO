@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .event_resources import ResourceLimits
+from .limits import validate_image_size
 
 IDENTITY = "triad-uno-v1"
 Backend = Literal["docker", "local"]
@@ -47,6 +48,7 @@ def inspect_image(image: str, policy: ResourceLimits | None = None) -> ImageSubm
         check=True,
     )
     data = json.loads(result.stdout)[0]
+    validate_image_size(data, image)
     if data.get("Os") != "linux" or data.get("Architecture") != "amd64":
         raise ValueError("submission must be a linux/amd64 image")
     if image not in data.get("RepoDigests", []):

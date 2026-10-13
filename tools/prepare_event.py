@@ -12,7 +12,7 @@ parser.add_argument("--image", required=True, help="registry/repository@sha256:.
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--teams", type=int, default=12)
 parser.add_argument("--appearances", type=int, default=5)
-parser.add_argument("--players", type=int, default=4)
+parser.add_argument("--players", type=int, choices=[4], default=4, help="UNO requires four players")
 parser.add_argument("--initial-hand-size", type=int, default=7)
 parser.add_argument("--points", type=float, nargs="+", default=[5, 3, 2, 1])
 parser.add_argument("--workers", type=int, default=1)
@@ -32,7 +32,7 @@ manifest = {
     "appearances":args.appearances,"workers":args.workers,
     "teams":[{"team":f"team#{i}","image":args.image} for i in range(1,args.teams+1)],
     "agent_policy":{"cpu":1,"ram_bytes":gib,"scratch_bytes":128*1024**2,"max_processes":64,
-                    "gpu_bytes":512*1024**2 if args.gpu_device else 0,"startup_seconds":60,"decision_seconds":5},
+                    "gpu_bytes":gib if args.gpu_device else 0,"startup_seconds":60,"decision_seconds":5},
     "host":{"cpu":args.host_cpu,"ram_bytes":int(args.host_ram_gib*gib),"scratch_bytes":int(args.host_scratch_gib*gib),
             "gpu_devices":{args.gpu_device:args.gpu_mib*1024**2} if args.gpu_device else {},
             "gpu_mode":"shared" if args.gpu_shared else "exclusive","gpu_max_agents_per_device":args.gpu_agent_cap,
