@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import math
 import logging
 import queue
@@ -38,9 +39,15 @@ class RunnerResult:
 
 
 class AgentProcess:
-    def __init__(self, command, cwd=None, stdout_limit=64 * 1024**2, cancel=None):
+    def __init__(self, command, cwd=None, stdout_limit=64 * 1024**2, cancel=None,
+                 retained_container=False, container_name=None, previous_start=None):
         self.command = command
         self.cancel = cancel
+        self.retained_container = retained_container
+        self.container_name = container_name
+        if self.container_name is None and command[:2] == ["docker", "run"] and "--name" in command:
+            self.container_name = command[command.index("--name") + 1]
+        self.previous_start = previous_start
         try:
             self.proc = subprocess.Popen(
                 command,
@@ -56,6 +63,7 @@ class AgentProcess:
         self._process_group = self.proc.pid if os.name == "posix" else None
         self.queue = queue.Queue(maxsize=2)
         self.failure = None
+        self._budget_lock = threading.RLock()
         self.stdout_bytes = self.stderr_bytes = 0
         self.stdout_limit = stdout_limit
         self.stderr_data = bytearray()
@@ -81,10 +89,15 @@ class AgentProcess:
                         raise InfrastructureError(
                             "Docker failed to create/start the container"
                         )
+                    if self.command[:2] == ["docker", "start"] and self.proc.wait(timeout=2) != 0:
+                        state = self.container_state()
+                        if state.get("Error") or state.get("StartedAt") == self.previous_start:
+                            raise InfrastructureError("Docker failed to restart the container")
                     raise RuntimeError("agent exited")
-                self.stdout_bytes += len(block)
-                if self.stdout_bytes > self.stdout_limit:
-                    raise ValueError("stdout budget exceeded")
+                with self._budget_lock:
+                    self.stdout_bytes += len(block)
+                    if self.stdout_bytes > self.stdout_limit:
+                        raise ValueError("stdout budget exceeded")
                 pending.extend(block)
                 while b"\n" in pending:
                     end = pending.index(b"\n")
@@ -99,25 +112,33 @@ class AgentProcess:
                 if len(pending) > protocol.MAX_PROTOCOL_LINE:
                     raise ValueError("oversized stdout line")
         except Exception as exc:  # noqa: BLE001 - isolate agent/transport faults and clean all sessions
-            self.failure = exc
+            self._record_failure(exc)
 
     def _read_stderr(self):
         while True:
             block = self.proc.stderr.read(8192)
             if not block:
                 return
-            self.stderr_bytes += len(block)
-            self.stderr_tail = (self.stderr_tail + block)[-4096:]
-            if any(marker in self.stderr_tail.lower() for marker in
-                   (b"cuda error", b"cuda out of memory", b"device-side assert", b"gpu has fallen off", b"driver shutting down")):
-                self.failure = InfrastructureError("CUDA/driver error; stop event and inspect GPU health")
-                return
-            remaining = max(0, protocol.MAX_STDERR_PER_GAME - len(self.stderr_data))
-            self.stderr_data.extend(block[:remaining])
-            self.stderr_truncated |= len(block) > remaining
-            if self.stderr_bytes > protocol.MAX_STDERR_PER_GAME:
-                self.failure = ValueError("stderr budget exceeded")
-                return
+            with self._budget_lock:
+                self.stderr_bytes += len(block)
+                self.stderr_tail = (self.stderr_tail + block)[-4096:]
+                if any(marker in self.stderr_tail.lower() for marker in
+                       (b"cuda error", b"cuda out of memory", b"device-side assert", b"gpu has fallen off", b"driver shutting down")):
+                    self._record_failure(InfrastructureError("CUDA/driver error; stop event and inspect GPU health"))
+                    return
+                remaining = max(0, protocol.MAX_STDERR_PER_GAME - len(self.stderr_data))
+                self.stderr_data.extend(block[:remaining])
+                self.stderr_truncated |= len(block) > remaining
+                if self.stderr_bytes > protocol.MAX_STDERR_PER_GAME:
+                    self._record_failure(ValueError("stderr budget exceeded"))
+                    return
+
+    def _record_failure(self, error):
+        # EOF and stderr readers can fail together. Never downgrade a driver
+        # or Docker infrastructure failure into a recoverable participant fault.
+        with self._budget_lock:
+            if not isinstance(self.failure, InfrastructureError) or isinstance(error, InfrastructureError):
+                self.failure = error
 
     def send(self, message, timeout=5.0):
         try:
@@ -180,13 +201,68 @@ class AgentProcess:
         self.send(message, timeout)
         return self.receive(max(0, deadline - time.monotonic()))
 
+    def reusable(self):
+        return (not self.closed and self.proc.poll() is None
+                and self.failure is None and self.queue.empty())
+
+    def begin_game(self, stdout_limit, cancel):
+        """Reset per-game transport budgets without hiding a process failure."""
+        if not self.reusable():
+            raise RuntimeError("agent execution is not reusable")
+        with self._budget_lock:
+            self.stdout_limit = stdout_limit
+            self.stdout_bytes = self.stderr_bytes = 0
+            self.stderr_data.clear()
+            self.stderr_tail = b""
+            self.stderr_truncated = False
+        self.cancel = cancel
+
+    def container_state(self):
+        try:
+            result = subprocess.run(
+                ["docker", "inspect", "--format", "{{json .State}}", self.container_name],
+                capture_output=True, timeout=5, check=False,
+            )
+            if result.returncode:
+                raise InfrastructureError("retained container is unavailable")
+            return json.loads(result.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            raise InfrastructureError("retained container state is unavailable") from exc
+
+    def can_restart_container(self):
+        return (not self.closed and self.retained_container and self.container_name is not None
+                and (self.failure is None or
+                     (isinstance(self.failure, RuntimeError) and str(self.failure) == "agent exited"))
+                and (self.proc.poll() is not None or
+                     (isinstance(self.failure, RuntimeError) and str(self.failure) == "agent exited")))
+
+    def restart_container(self, stdout_limit, cancel):
+        """Attach to a new entrypoint execution in the same stopped container."""
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise InfrastructureError("exited agent attachment did not finish") from exc
+        state = self.container_state()
+        if state.get("Running"):
+            raise InfrastructureError("agent attachment exited while its container is running")
+        self._close_process()
+        # Keep the old object's container cleanup ownership until construction
+        # succeeds, so a failed docker start cannot leave an unowned container.
+        replacement = AgentProcess(
+            ["docker", "start", "--attach", "--interactive", self.container_name],
+            stdout_limit=stdout_limit, cancel=cancel, retained_container=True,
+            container_name=self.container_name, previous_start=state.get("StartedAt"),
+        )
+        self.closed = True
+        return replacement
+
     def close(self):
         if self.closed:
             return
         self.closed = True
         # Kill the container itself, not merely its attached Docker client.
-        if self.command[:2] == ["docker", "run"] and "--name" in self.command:
-            name = self.command[self.command.index("--name") + 1]
+        if self.container_name is not None:
+            name = self.container_name
             try:
                 deadline = time.monotonic() + 10
                 while True:
@@ -273,10 +349,44 @@ class Cancelled(InfrastructureError):
     """Interrupted games are never accepted or scored."""
 
 
+class PersistentAgentPool:
+    """Own a table's containers and reservations until confirmed cleanup."""
+
+    def __init__(self):
+        self.processes = {}
+        self.submissions = {}
+        self.commands = {}
+        self.resource_pool = None
+        self.resource_token = None
+        self.cleanup_failed = False
+        self.lock = threading.Lock()
+
+    def close(self):
+        uncertain = self.cleanup_failed
+        errors = []
+        for seat, process in list(self.processes.items()):
+            self.processes.pop(seat, None)
+            try:
+                process.close()
+            except BaseException as exc:
+                errors.append(str(exc))
+        if errors or uncertain:
+            self.cleanup_failed = True
+            error = CleanupError("; ".join(errors) or "persistent table has uncertain cleanup")
+            if self.resource_token is not None:
+                self.resource_pool.quarantine(self.resource_token, error)
+            raise error
+        if self.resource_token is not None:
+            self.resource_pool.release(self.resource_token)
+        self.resource_token = None
+        self.submissions.clear()
+        self.commands.clear()
+
+
 def run_commands(commands, seed=None, config=None, timeout=5., init_timeout=60.,
                  game_id=None, max_restarts=2, match_timeout=600.,
                  stdout_limit=64 * 1024**2, admission=None, cancel=None,
-                 trusted_development=False):
+                 trusted_development=False, persistent_pool=None):
     """UNO lifecycle with bounded retries; only participant failures use fallback."""
     import uuid
     from .agent_session import apply_fallback_keep, build_outcome
@@ -291,7 +401,8 @@ def run_commands(commands, seed=None, config=None, timeout=5., init_timeout=60.,
         raise ValueError("invalid runtime limits")
     game_id = game_id or uuid.uuid4().hex
     state = engine.new_game(config, seed)
-    processes, checkpoints, diagnostics = {}, dict.fromkeys(commands), {}
+    processes = persistent_pool.processes if persistent_pool is not None else {}
+    checkpoints, diagnostics = dict.fromkeys(commands), {}
     diagnostics["execution_start_ns"] = time.time_ns()
     attempts, fallbacks = dict.fromkeys(commands, 0), dict.fromkeys(commands, 0)
     latencies = {s: [] for s in commands}
@@ -340,14 +451,55 @@ def run_commands(commands, seed=None, config=None, timeout=5., init_timeout=60.,
         attempts[seat] += 1
         started = time.monotonic()
         budget = min(init_timeout, remaining if remaining is not None else init_timeout, max(0., deadline - started))
-        with admission.startup(budget) if admission else nullcontext():
+        process = processes.get(seat)
+        restart = None
+        if process is not None and isinstance(process.failure, InfrastructureError):
+            raise process.failure
+        if process is not None and not process.reusable():
+            if process.can_restart_container():
+                restart = process
+            else:
+                stop(seat)
+            process = None
+        if process is not None:
+            try:
+                process.begin_game(stdout_limit, cancel)
+                reply = exchange(seat, protocol.build_initialize(game_id, seat, rid(), config.max_turns, config=config.to_dict()),
+                                 "ready", max(0., budget - (time.monotonic() - started)))
+            except (BrokenPipeError, RuntimeError) as exc:
+                # Legacy agents may send done and then exit. Their Docker
+                # attachment can look alive briefly while CUDA shuts down.
+                # Retry that boundary once as a normal cold initialization.
+                if isinstance(process.failure, InfrastructureError):
+                    raise process.failure
+                if isinstance(exc, InfrastructureError) or (not isinstance(exc, BrokenPipeError) and str(exc) not in ("agent exited", "agent execution is not reusable")):
+                    raise
+                if process.retained_container and process.container_name is not None:
+                    restart = process
+                else:
+                    stop(seat)
+                process = None
+            else:
+                diagnostics.setdefault("reused_seats", []).append(seat)
+                if checkpoints[seat] is None:
+                    checkpoints[seat] = reply.get("agent_state")
+                return
+        # Warm initialize performs a new game handshake without launching an
+        # execution. Only cold process creation uses the global startup gate.
+        with admission.startup(max(0., budget - (time.monotonic() - started))) if admission and process is None else nullcontext():
             check_cancel()
-            processes[seat] = AgentProcess(commands[seat], stdout_limit=stdout_limit, cancel=cancel)
+            if restart is not None:
+                processes[seat] = restart.restart_container(stdout_limit, cancel)
+                diagnostics.setdefault("restarted_container_seats", []).append(seat)
+            elif process is None:
+                processes[seat] = AgentProcess(commands[seat], stdout_limit=stdout_limit, cancel=cancel,
+                                              retained_container=persistent_pool is not None)
             reply = exchange(seat, protocol.build_initialize(game_id, seat, rid(), config.max_turns, config=config.to_dict()),
                              "ready", max(0., budget - (time.monotonic() - started)))
             if checkpoints[seat] is None:
                 checkpoints[seat] = reply.get("agent_state")
 
+    completed = False
     try:
         # All table reservations have been made before the first process exists.
         for seat in commands:
@@ -405,14 +557,26 @@ def run_commands(commands, seed=None, config=None, timeout=5., init_timeout=60.,
                 raise
             except (ValueError, TimeoutError, RuntimeError, BrokenPipeError) as exc:
                 fault(seat, "FINISHED", exc)
+        completed = True
     finally:
         errors = []
+        asynchronous_failure = None
         for seat in list(processes):
+            if isinstance(processes[seat].failure, InfrastructureError):
+                asynchronous_failure = processes[seat].failure
+                completed = False
+            if completed and persistent_pool is not None and (processes[seat].reusable() or processes[seat].can_restart_container()):
+                diagnostics.setdefault(str(seat), []).append(processes[seat].diagnostics())
+                continue
             try:
                 stop(seat)
             except BaseException as exc:
                 errors.append(str(exc))
         if errors:
+            if persistent_pool is not None:
+                persistent_pool.cleanup_failed = True
             raise CleanupError("; ".join(errors))
+        if asynchronous_failure is not None:
+            raise asynchronous_failure
     diagnostics["execution_end_ns"] = time.time_ns()
     return RunnerResult(state, fallbacks, faults, latencies, trace, diagnostics, checkpoints)

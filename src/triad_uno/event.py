@@ -1,6 +1,7 @@
 """Official image-only UNO event runtime. Private artifacts must not be published."""
 import argparse
 from collections import deque
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import hashlib
@@ -18,6 +19,7 @@ from . import engine
 from .atomic import atomic_write_json
 from .event_match import run_match
 from .event_preflight import preflight
+from .event_runner import CleanupError, PersistentAgentPool
 from .event_resources import HostAdmission, ResourceLimits, ResourcePool
 from .event_scoring import outcome_record, scoreboard
 from .event_submissions import inspect_image, validate_image_reference
@@ -52,6 +54,8 @@ def validate_manifest(manifest):
         raise ValueError("approved_bases must be a list of immutable image digests")
     for base in approved_bases:
         validate_image_reference(base)
+    if type(manifest.get("reuse_containers", True)) is not bool:
+        raise ValueError("reuse_containers must be a boolean")
     workers = manifest.get("workers", 1)
     if type(workers) is not int or not 1 <= workers <= 64:
         raise ValueError("workers must be an integer from 1 to 64")
@@ -164,54 +168,89 @@ def _dispatch(manifest, output, cancel, execution_id=None):
                 reports[item.image] = preflight(item, config, pool, admission, execution_id)
         atomic_write_json(output / "private-preflight.json", reports)
 
+        sessions = threading.local()
+        tables = []
+        tables_lock = threading.Lock()
+
+        def reclaim_idle():
+            with tables_lock:
+                snapshot = list(tables)
+            for table in snapshot:
+                if table.lock.acquire(blocking=False):
+                    try:
+                        table.close()
+                    finally:
+                        table.lock.release()
+
         def execute(game):
             try:
-                return run_match({s: submissions[t] for s, t in enumerate(game["seats"])}, game["seed"], config,
-                                 pool, admission, cancel, plan["event_id"] + "-g" + str(game["index"]),
-                                 execution_id=execution_id, **runtime)
+                options = dict(runtime)
+                if manifest.get("reuse_containers", True):
+                    if not hasattr(sessions, "table"):
+                        sessions.table = PersistentAgentPool()
+                        with tables_lock:
+                            tables.append(sessions.table)
+                    options.update(persistent_pool=sessions.table, reclaim_idle=reclaim_idle)
+                else:
+                    sessions.table = None
+                with sessions.table.lock if sessions.table is not None else nullcontext():
+                    return run_match({s: submissions[t] for s, t in enumerate(game["seats"])}, game["seed"], config,
+                                     pool, admission, cancel, plan["event_id"] + "-g" + str(game["index"]),
+                                     execution_id=execution_id, **options)
             except BaseException:
                 cancel.set()
                 raise
 
         workers = manifest.get("workers", 1)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="uno-event") as executor:
-            queue = deque()
-            source = iter(pending)
-            def enqueue():
-                game = next(source, None)
-                if game is not None:
-                    queue.append((game, executor.submit(execute, game)))
-            try:
-                for _ in range(workers):
-                    enqueue()
-                while queue:
-                    game, future = queue.popleft()
-                    result = future.result()
-                    outcome = outcome_record(result.state)
-                    trace = {"seed": game["seed"], "config": config.to_dict(), "outcome": outcome,
-                             "actions": result.trace, "history": result.state.history,
-                             "final_hands": [[asdict(c) for c in hand] for hand in result.state.hands],
-                             "checkpoints": result.checkpoints}
-                    record = {"game": game["index"], "seats": game["seats"], "plan_id": digest(plan),
-                              "outcome": outcome, "points": {t: outcome["points"][str(s)] for s, t in enumerate(game["seats"])},
-                              "winner": game["seats"][result.state.outcome.placements[0]] if result.state.outcome.placements else None,
-                              "fallbacks": {t: result.fallbacks[s] for s, t in enumerate(game["seats"])},
-                              "faults": result.faults, "latencies": result.latencies, "diagnostics": result.diagnostics,
-                              "turns": result.state.turn_count, "image_ids": {t: submissions[t].image_id for t in game["seats"]}}
-                    trace_path = output / "traces" / f"{game['index']:06}.json"
-                    record_path = output / "results" / f"{game['index']:06}.json"
-                    atomic_write_json(trace_path, trace)
-                    atomic_write_json(record_path, record)
-                    receipts[str(game["index"])] = {"result": hashlib.sha256(record_path.read_bytes()).hexdigest(),
-                                                   "trace": hashlib.sha256(trace_path.read_bytes()).hexdigest()}
-                    atomic_write_json(output / "accepted.json", receipts)
-                    results.append(record)
-                    atomic_write_json(output / "standings.json", scoreboard(results, teams))
-                    enqueue()
-            finally:
-                cancel.set()
-                for _, future in queue:
-                    future.cancel()
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="uno-event") as executor:
+                queue = deque()
+                source = iter(pending)
+                def enqueue():
+                    game = next(source, None)
+                    if game is not None:
+                        queue.append((game, executor.submit(execute, game)))
+                try:
+                    for _ in range(workers):
+                        enqueue()
+                    while queue:
+                        game, future = queue.popleft()
+                        result = future.result()
+                        outcome = outcome_record(result.state)
+                        trace = {"seed": game["seed"], "config": config.to_dict(), "outcome": outcome,
+                                 "actions": result.trace, "history": result.state.history,
+                                 "final_hands": [[asdict(c) for c in hand] for hand in result.state.hands],
+                                 "checkpoints": result.checkpoints}
+                        record = {"game": game["index"], "seats": game["seats"], "plan_id": digest(plan),
+                                  "outcome": outcome, "points": {t: outcome["points"][str(s)] for s, t in enumerate(game["seats"])},
+                                  "winner": game["seats"][result.state.outcome.placements[0]] if result.state.outcome.placements else None,
+                                  "fallbacks": {t: result.fallbacks[s] for s, t in enumerate(game["seats"])},
+                                  "faults": result.faults, "latencies": result.latencies, "diagnostics": result.diagnostics,
+                                  "turns": result.state.turn_count, "image_ids": {t: submissions[t].image_id for t in game["seats"]}}
+                        trace_path = output / "traces" / f"{game['index']:06}.json"
+                        record_path = output / "results" / f"{game['index']:06}.json"
+                        atomic_write_json(trace_path, trace)
+                        atomic_write_json(record_path, record)
+                        receipts[str(game["index"])] = {"result": hashlib.sha256(record_path.read_bytes()).hexdigest(),
+                                                       "trace": hashlib.sha256(trace_path.read_bytes()).hexdigest()}
+                        atomic_write_json(output / "accepted.json", receipts)
+                        results.append(record)
+                        atomic_write_json(output / "standings.json", scoreboard(results, teams))
+                        enqueue()
+                finally:
+                    cancel.set()
+                    for _, future in queue:
+                        future.cancel()
+        finally:
+            errors = []
+            for table in tables:
+                try:
+                    table.close()
+                except BaseException as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise CleanupError("; ".join(errors))
+
     finally:
         if admission:
             admission.close()

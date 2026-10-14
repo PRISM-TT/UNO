@@ -157,6 +157,26 @@ LockFileEx and POSIX flock coordinate admission and ledger updates. Host startup
 is serialized to reduce model-loading spikes. Independent leases release
 independently, after container cleanup.
 
+The evaluator reuses healthy containers between games by default. Each worker
+keeps one table and its entire resource lease. Reuse requires the same immutable
+images and limits (seat rotation is supported); changed table composition closes
+the old executions before acquiring another lease. Idle tables can be reclaimed
+when other games need their reservations. All retained containers are removed
+before event shutdown, and uncertain cleanup keeps the lease quarantined.
+
+Every game sends a new `initialize` and starts with fresh checkpoints, retry
+counters, and transport budgets. An agent that stays alive after `done` can keep
+its imported libraries and loaded model; its warm handshake does not use the
+cold-start gate. Agents that exit after `done` also retain their Docker container:
+the evaluator runs `docker start --attach --interactive` to restart the original
+entrypoint in that same stopped container. Its user, image, network isolation,
+read-only root and resource limits remain the original Docker configuration.
+PyTorch/CUDA must initialize again; container reuse cannot retain an exited
+process's memory. Containers are removed if their table changes or at shutdown.
+No participant image or entrypoint is modified. Set top-level
+`"reuse_containers": false` in the event manifest to require fresh containers
+for every game; this setting is part of the frozen event identity.
+
 Exclusive GPU mode is the default: four GPU players require four devices.
 Opt-in `gpu_mode: "shared"` permits concurrent contexts on the same device,
 subject to `gpu_max_agents_per_device`, `gpu_memory_fraction` headroom, and
