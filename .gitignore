@@ -1,6 +1,13 @@
 __pycache__
 *.env
+.env
+.env.*
+!.env.example
 *.venv/
+build/
+dist/
+*.egg-info/
+*.py[cod]
 .ruff_cache/
 .pytest_cache/
 .DS_Store
@@ -13,4 +20,8 @@ private-*.json
 leases.json
 *.key
 *.pem
+*.db
+*.sqlite
+*.sqlite3
+*.log
 .mypy_cache/

@@ -20,8 +20,8 @@
 
 ## Durable tradeoffs (ADRs to write as platform grows)
 
-- Triad UNO v1 event rules (no stacking/challenges, restricted draw-1, WD4 colour-absence enforcement, autoUNO, 1000-turn draw with equal points, finish-continuation to all placements).
+- Triad UNO v1 event rules (no stacking/challenges, restricted draw-1, WD4 colour-absence enforcement, autoUNO, 1000-turn cap preserving confirmed finishes while unfinished seats share remaining points, finish-continuation to all placements).
 - Newline-JSON protocol with request-scoped `a0..` ids; stdout protocol-only.
 - Per-seat private broadcast (own hand + counts + played card), full hands only in trusted organizer logs — answers “broadcast their current hand” as the receiver’s own hand.
 - GPU execution on shared A40: no hard VRAM partitions; monitor + fixed eval config.
-- Final scoring: fixed-schedule mean placement points (5/3/2/1, draw 2.75), uncertainty over 4-game seat-rotation blocks.
+- Final scoring: aggregate scheduled placement points (5/3/2/1; 2.75 only for a pure no-finisher draw), unique event ranks with the published opponent-victory tiebreak, uncertainty over 4-game seat-rotation blocks.

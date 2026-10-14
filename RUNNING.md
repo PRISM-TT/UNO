@@ -23,27 +23,30 @@ git clone --branch implementation/event-runtime https://github.com/PRISM-TT/unoE
 
 `uno-agent` is an optional local personal-agent folder, not a fourth published
 repository. Its image-build example applies only when that folder is present.
+Install the pinned uv version (0.11.28) before running these checks.
 
 ```powershell
 Set-Location 'C:\Users\Kishlaya\Desktop\PRISM\TECH TATVA\UNO'
-$env:PYTHONPATH = (Join-Path $PWD 'UNO/src')
-python -m pip install pytest jsonschema fastapi httpx python-multipart
-python -m pytest UNO/tests --ignore=UNO/tests/test_server.py -q
-python -m pytest unoSDK/tests -q
-python -m pytest unoEngine/tests -q
-python UNO/tools/sync_sdk.py --check
-python unoSDK/tools/check.py --agent python
-python unoSDK/tools/check.py --agent ts
+uv sync --project UNO --locked
+uv sync --project unoSDK --locked
+uv sync --project unoEngine --locked
+uv run --project UNO --locked pytest UNO/tests --ignore=UNO/tests/test_server.py -q
+uv run --project unoSDK --locked pytest unoSDK/tests -q
+uv run --project unoEngine --locked pytest unoEngine/tests -q
+uv run --project UNO --locked python UNO/tools/sync_sdk.py --check
+uv run --project unoSDK --locked python unoSDK/tools/check.py --agent python
+uv run --project unoSDK --locked python unoSDK/tools/check.py --agent ts
 ```
 
 The historical registration/upload portal integration test is outside event scope and stalled in this Windows environment; it is excluded from these commands.
 
 The engine suite includes an existing 10,000-game in-process invariant test;
 it does not launch Docker or GPUs. For a quick development check use
-`python -m pytest UNO/tests --ignore=UNO/tests/test_soak.py --ignore=UNO/tests/test_server.py -q`.
+`uv run --project UNO --locked pytest UNO/tests --ignore=UNO/tests/test_soak.py --ignore=UNO/tests/test_server.py -q`.
 The SDK TypeScript symlink test skips when Windows denies symlink creation.
-To keep test dependencies local, use `pip install --target .test-deps ...`, add
-that absolute directory to PYTHONPATH, and use a writable pytest `--basetemp`.
+For an offline setup, first populate uv's cache with the locked dependencies,
+then use `uv sync --project UNO --locked --offline` (and the equivalent command
+for the SDK and engine). Pytest can use a writable `--basetemp` when required.
 
 ## Build participant images
 
@@ -116,8 +119,8 @@ coverage. GPU needs never influence opponent selection.
 Prepare a 100-team CPU example, using copies of one digest only for rehearsal:
 
 ```powershell
-python UNO/tools/prepare_event.py --image $Image --output event-output/cpu-event.json --teams 100 --appearances 20 --players 4 --initial-hand-size 7 --points 5 3 2 1 --workers 2 --host-cpu 8 --host-ram-gib 8 --host-scratch-gib 2 --host-lock-dir "$PWD/host-resources"
-python -m triad_uno.event event-output/cpu-event.json --validate-only
+uv run --project UNO --locked python UNO/tools/prepare_event.py --image $Image --output event-output/cpu-event.json --teams 100 --appearances 20 --players 4 --initial-hand-size 7 --points 5 3 2 1 --workers 2 --host-cpu 8 --host-ram-gib 8 --host-scratch-gib 2 --host-lock-dir "$PWD/host-resources"
+uv run --project UNO --locked python -m triad_uno.event event-output/cpu-event.json --validate-only
 ```
 
 Replace every roster image with the team's actual digest. `$Image` above must
@@ -135,8 +138,8 @@ absolute path.
 CPU container validation and event execution:
 
 ```powershell
-python -m triad_uno.image_check $Image --manifest event-output/cpu-event.json
-python -m triad_uno.event event-output/cpu-event.json --output event-output/run-001
+uv run --project UNO --locked python -m triad_uno.image_check $Image --manifest event-output/cpu-event.json
+uv run --project UNO --locked python -m triad_uno.event event-output/cpu-event.json --output event-output/run-001
 ```
 
 Explicit reproducible debugging: add `--seed 42` to `prepare_event.py`.
@@ -224,7 +227,7 @@ An orphan file from a crash between acceptance writes requires inspection
 before resume. No accepted games are rerun. OS directory locks release on crash.
 
 ```powershell
-python -m triad_uno.event event-output/cpu-event.json --output event-output/run-001
+uv run --project UNO --locked python -m triad_uno.event event-output/cpu-event.json --output event-output/run-001
 Get-Content event-output/run-001/standings.json -Raw | ConvertFrom-Json | Format-Table rank,team,games,wins,total_points,relative_score,participant_faults,fallbacks
 ```
 
@@ -264,10 +267,10 @@ choosing two scored games at once. Never change a frozen event mid-run.
 After approval, prepare configuration (does not itself execute hardware):
 
 ```powershell
-python UNO/tools/prepare_event.py --image $Image --output event-output/cuda-12.json --teams 12 --appearances 5 --players 4 --initial-hand-size 7 --points 5 3 2 1 --workers 1 --host-cpu 4 --host-ram-gib 4 --host-scratch-gib 1 --host-lock-dir "$PWD/host-resources" --gpu-device GPU-d769a7c3-698c-8cb8-4a66-f7dfc9c97cdf --gpu-mib 6141 --gpu-shared --gpu-agent-cap 4
-python -m triad_uno.event event-output/cuda-12.json --validate-only
-python -m triad_uno.hardware event-output/cuda-12.json --output verification-output/probe-4 --mode probe --agents 4 --execute
-python -m triad_uno.hardware event-output/cuda-12.json --output verification-output/scored-12 --mode event --execute
+uv run --project UNO --locked python UNO/tools/prepare_event.py --image $Image --output event-output/cuda-12.json --teams 12 --appearances 5 --players 4 --initial-hand-size 7 --points 5 3 2 1 --workers 1 --host-cpu 4 --host-ram-gib 4 --host-scratch-gib 1 --host-lock-dir "$PWD/host-resources" --gpu-device GPU-d769a7c3-698c-8cb8-4a66-f7dfc9c97cdf --gpu-mib 6141 --gpu-shared --gpu-agent-cap 4
+uv run --project UNO --locked python -m triad_uno.event event-output/cuda-12.json --validate-only
+uv run --project UNO --locked python -m triad_uno.hardware event-output/cuda-12.json --output verification-output/probe-4 --mode probe --agents 4 --execute
+uv run --project UNO --locked python -m triad_uno.hardware event-output/cuda-12.json --output verification-output/scored-12 --mode event --execute
 ```
 
 Use `$Image` resolved from the CUDA fixture for these commands. The guarded
@@ -301,7 +304,7 @@ Docker images are capped at 1.5 GiB; existing turn limits and scoring stay uncha
 Use the trusted organizer checker against the participant checkout:
 
 ```sh
-python tools/check_submission_size.py --repo /path/to/participant --revision FROZEN_SHA --image REGISTRY/TEAM@sha256:DIGEST
+uv run --project UNO --locked python tools/check_submission_size.py --repo /path/to/participant --revision FROZEN_SHA --image REGISTRY/TEAM@sha256:DIGEST
 ```
 
 Run from this organizer repository. The source check respects Git ignore rules;

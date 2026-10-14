@@ -27,8 +27,8 @@ A turn count is a game-length limit, not a measurement of CPU execution time.
 Run from your participant repository (Python 3.11+ and Git; no Python packages needed):
 
 ```sh
-python tools/check_submission_size.py
-python tools/check_submission_size.py --revision HEAD
+uv run --locked python tools/check_submission_size.py
+uv run --locked python tools/check_submission_size.py --revision HEAD
 ```
 
 The first command measures the current working files selected by Git: tracked files
@@ -48,7 +48,7 @@ After building, include the installed runtime dependencies in the check:
 
 ```sh
 docker build --platform linux/amd64 -t participant-agent:check .
-python tools/check_submission_size.py --revision HEAD --image participant-agent:check
+uv run --locked python tools/check_submission_size.py --revision HEAD --image participant-agent:check
 ```
 
 Add `--json` for a machine-readable report. Exit codes are 0 for a passing size check,
