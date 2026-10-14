@@ -331,7 +331,7 @@ def _image_digest(tag: str, exe: str) -> str:
     return image
 
 
-def _build_image(context: Path, digest: str) -> tuple[str | None, JsonDict]:
+def _build_image(context: Path, digest: str, approved_bases=()) -> tuple[str | None, JsonDict]:
     """Build in Docker and return an immutable image reference.
 
     A local subprocess worker is retained only as an explicit development
@@ -367,7 +367,7 @@ def _build_image(context: Path, digest: str) -> tuple[str | None, JsonDict]:
             [exe, "image", "inspect", tag], capture_output=True, text=True,
             timeout=30, check=True,
         )
-        validate_image_size(json.loads(inspected.stdout)[0], tag)
+        validate_image_size(json.loads(inspected.stdout)[0], tag, approved_bases)
         image = _image_digest(tag, exe)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
         return None, {"mode": "docker", "ok": False, "error": str(exc)}
@@ -468,7 +468,8 @@ def _count_fallbacks(infos: list[MatchResult | JsonDict]) -> int:
 
 
 def run_validation(
-    conn: sqlite3.Connection, version_id: int, run_games: RunGames | None = None
+    conn: sqlite3.Connection, version_id: int, run_games: RunGames | None = None,
+    *, approved_bases=(),
 ) -> JsonDict:
     """Disposable validation: handshake, fixtures, baselines, restart, resources.
 
@@ -501,7 +502,7 @@ def run_validation(
         image: str | None = None
         build_report: JsonDict = {"mode": "injected-worker", "ok": True}
     else:
-        image, build_report = _build_image(context, row["digest"])
+        image, build_report = _build_image(context, row["digest"], approved_bases=approved_bases)
     report["stages"]["build"] = {
         "ok": bool(
             image is not None

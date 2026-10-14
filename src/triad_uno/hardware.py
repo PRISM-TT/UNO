@@ -164,7 +164,7 @@ def overlap(intervals):
 
 def probe(manifest, output, scope, cancel, agents=4, iterations=30):
     config, _, policy, _, _ = validate_manifest(manifest)
-    item = inspect_image(manifest["teams"][0]["image"], policy)
+    item = inspect_image(manifest["teams"][0]["image"], policy, approved_bases=manifest.get("approved_bases", []))
     if not item.limits.gpu_bytes:
         raise ValueError("concurrent CUDA probe requires the CUDA ML fixture")
     pool = ResourcePool(**manifest["host"])
@@ -243,7 +243,7 @@ def child(manifest, output, scope, mode, agents, cancel):
         pool = ResourcePool(**manifest["host"])
         try:
             for entry in manifest["teams"]:
-                preflight(inspect_image(entry["image"], policy), config, pool, execution_id=scope)
+                preflight(inspect_image(entry["image"], policy, approved_bases=manifest.get("approved_bases", [])), config, pool, execution_id=scope)
         finally:
             pool.close()
     else:

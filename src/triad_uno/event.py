@@ -47,6 +47,11 @@ def validate_manifest(manifest):
         raise ValueError("maximum per-team tournament points must be finite")
     for entry in entries:
         validate_image_reference(entry["image"])
+    approved_bases = manifest.get("approved_bases", [])
+    if not isinstance(approved_bases, list):
+        raise ValueError("approved_bases must be a list of immutable image digests")
+    for base in approved_bases:
+        validate_image_reference(base)
     workers = manifest.get("workers", 1)
     if type(workers) is not int or not 1 <= workers <= 64:
         raise ValueError("workers must be an integer from 1 to 64")
@@ -109,7 +114,10 @@ def load_accepted(output, plan):
 def _dispatch(manifest, output, cancel, execution_id=None):
     config, teams, policy, runtime, _ = validate_manifest(manifest)
     identity = {"manifest": digest(manifest), "runtime": runtime_fingerprint()}
-    submissions = {e["team"]: inspect_image(e["image"], policy) for e in manifest["teams"]}
+    approved_bases = manifest.get("approved_bases", [])
+    inspected = {image: inspect_image(image, policy, approved_bases=approved_bases)
+                 for image in dict.fromkeys(e["image"] for e in manifest["teams"])}
+    submissions = {e["team"]: inspected[e["image"]] for e in manifest["teams"]}
     images = {team: asdict(item) for team, item in submissions.items()}
     docker = subprocess.run(["docker", "version", "--format", "{{json .Server}}"], capture_output=True,
                             text=True, timeout=15, check=True)

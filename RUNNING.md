@@ -299,8 +299,10 @@ registration services or model-training pipeline were added.
 
 ## Fixed participant limits and source checks
 
-Per-agent RAM and GPU VRAM are capped at 1 GiB. Complete source archives and
-Docker images are capped at 1.5 GiB; existing turn limits and scoring stay unchanged.
+Per-agent RAM and GPU VRAM are capped at 1 GiB. Participant source code/assets
+and added image layers are capped at 1.5 GiB. Organizer-approved dependency
+base layers are exempt; without approval the whole-image cap remains enforced.
+Existing turn limits and scoring stay unchanged.
 Use the trusted organizer checker against the participant checkout:
 
 ```sh
@@ -312,3 +314,18 @@ tracked files always count. Fetch/materialize every frozen LFS asset before pack
 See [resource limits](docs/resource-limits.md). Old cached images with larger resource
 labels must be rebuilt before admission; historical rehearsal reports are not the
 current resource policy.
+
+## Shared PyTorch 2.7.1 / CUDA 12.8 runtime
+
+Build `unoSDK/Dockerfile.gpu.shared` or `unoModel/Dockerfile.gpu.shared` to reuse
+the official runtime in `examples/approved-bases.json`. When preparing a GPU
+event, pass `--approved-base` with that exact digest; repeat the option for
+multiple organizer-approved runtimes. The resulting manifest's `approved_bases`
+is used by event admission, image checking and guarded hardware verification.
+The organizer may also pass `approved_bases` to the submission validation API;
+participants cannot approve their own dependency exemptions.
+
+Never put participant source or model weights in an approved dependency base.
+All layers added to it count, including extra dependency installs and generated
+weights. CPU submissions require their own approved CPU runtime when a manifest
+sets `approved_bases`.

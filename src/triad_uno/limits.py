@@ -5,11 +5,22 @@ MAX_GPU_BYTES = 1024**3
 MAX_SUBMISSION_BYTES = 3 * 1024**3 // 2
 
 
-def validate_image_size(data, image=None):
-    """Reject oversized metadata and measure actual uncompressed layers when supplied."""
+def validate_image_size(data, image=None, approved_bases=()):
+    """Exempt approved dependency bases; retain strict legacy checks otherwise."""
     size = data.get("Size")
     if type(size) is not int or size < 0:
         raise ValueError("image inspect must report a nonnegative Size in bytes")
+    if approved_bases:
+        from .image_size import measure_submission_image
+
+        if image is None:
+            raise ValueError("approved-base admission requires an actual image")
+        report = measure_submission_image(
+            image, approved_bases, data=data, limit_bytes=MAX_SUBMISSION_BYTES
+        )
+        if not report["ok"]:
+            raise ValueError("participant layers exceed 1.5 GiB code/assets limit")
+        return report
     if image is not None and size <= MAX_SUBMISSION_BYTES:
         size = uncompressed_image_size(image)
     if size > MAX_SUBMISSION_BYTES:

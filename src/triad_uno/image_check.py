@@ -16,7 +16,7 @@ def main():
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     config, _, policy, _, _ = validate_manifest(manifest)
-    item = inspect_image(args.image, policy)
+    item = inspect_image(args.image, policy, approved_bases=manifest.get("approved_bases", []))
     if args.inspect_only:
         print(item)
         return

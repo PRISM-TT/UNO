@@ -25,3 +25,5 @@ leases.json
 *.sqlite3
 *.log
 .mypy_cache/
+
+/reports/shared-base-verification*/
